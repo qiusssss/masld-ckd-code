@@ -1,0 +1,2 @@
+# PowerShell verifies the original file bytes against PROGRAM_SHA256.txt.
+Kailuan/** -text

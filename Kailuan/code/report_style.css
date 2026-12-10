@@ -1,0 +1,27 @@
+body {
+  color: #253746;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
+  font-size: 15px;
+  line-height: 1.65;
+  max-width: 1320px;
+}
+
+h1, h2, h3 { color: #19324a; font-weight: 650; }
+h1 { border-bottom: 2px solid #d8e2e9; padding-bottom: 0.35em; }
+h2 { margin-top: 1.8em; border-left: 5px solid #4e79a7; padding-left: 0.55em; }
+h3 { margin-top: 1.35em; color: #365b75; }
+
+.tocify { border: 0; box-shadow: 0 2px 12px rgba(31, 56, 76, 0.08); }
+.tocify-item.active { background-color: #315a7d; }
+
+pre, code { font-size: 12px; }
+pre { border: 1px solid #dbe4ea; border-radius: 6px; background: #f7f9fa; }
+
+.table-responsive, .kable-table { margin: 1em 0 1.8em 0; }
+table { width: 100%; }
+caption { color: #19324a; font-weight: 650; font-size: 15px; text-align: left; }
+th { white-space: nowrap; }
+td { vertical-align: top; }
+
+img { max-width: 100%; height: auto; margin: 0.8em auto 1.8em auto; }
+.figure { text-align: center; }

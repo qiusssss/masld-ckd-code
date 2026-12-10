@@ -1,0 +1,420 @@
+---
+title: "主分析 SLD · 开滦队列（二）：共同基线、纳排流程与研究方案"
+author: "沙婉秋"
+date: "`r format(Sys.Date(), '%Y-%m-%d')`"
+params:
+  continuous_summary_mode:
+    label: "Continuous-variable summary"
+    value: "prespecified"
+    input: select
+    choices:
+      - "prespecified"
+      - "distribution"
+output:
+  html_document:
+    css: report_style.css
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: hide
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo=TRUE,message=FALSE,warning=FALSE,error=FALSE)
+options(stringsAsFactors=FALSE,scipen=999)
+suppressPackageStartupMessages(library(data.table))
+PROJECT_ROOT_RMD <- normalizePath(dirname(knitr::current_input(dir=TRUE)))
+knitr::opts_knit$set(root.dir=PROJECT_ROOT_RMD)
+source(file.path(PROJECT_ROOT_RMD, "functions.R"), local = TRUE)
+source(file.path(PROJECT_ROOT_RMD, "cohorts.R"), local = TRUE)
+CONFIG_AT_START <- load_analysis_config(PROJECT_ROOT_RMD)
+assert_tongren_stages_allowed(CONFIG_AT_START, "02")
+BASELINE_CONTINUOUS_SUMMARY_MODE <- tolower(trimws(params$continuous_summary_mode))
+if (!BASELINE_CONTINUOUS_SUMMARY_MODE %in% c("prespecified","distribution")) {
+  stop("continuous_summary_mode must be prespecified or distribution.")
+}
+```
+
+## 分析目的
+
+内容一与二分类模型共用基线。内容二同时保留“两次 SLD 记录定义四分类动态暴露”主分析；因其暴露起点要求不同，它在流程和方案图中作为内容二的另一条并列主分析路径。
+
+主分析将单次 FPG 6.1–6.9 mmol/L 定义为空腹血糖受损。03、04 和 04B 在各自的敏感性分析中将下限改为 5.6 mmol/L。确认型 IFG 不进入本次分析。四分类与二分类主模型仅调整年龄、性别，逐转移估计、不共享系数；主分析使用一份合作方已完成插补的分析面板完成配置规定次数的受试者 bootstrap，逐批保存。扩展调整包括年龄、性别、SBP 三项调整和六协变量调整。在这两组模型中，年龄和性别以外的调整协变量在各转移间共享系数。04 和 04B 各设一项严格 MASLD 敏感性分析。输入由合作方完成清洗，本项目主分析与敏感性均不进行多重插补，不回填或修正测量值。S1–S4保留区间删失，S5死亡采用精确日期并作为CKD竞争事件，报告5年及10年风险。
+
+```{r baseline-summary-mode, echo=FALSE, results='asis'}
+cat(sprintf("<p><strong>本次连续变量汇总模式：%s</strong></p>",
+            BASELINE_CONTINUOUS_SUMMARY_MODE))
+```
+
+```{r helper-functions}
+first_exact_baseline <- function(panel) {
+  panel <- data.table::copy(data.table::as.data.table(panel))
+  data.table::setorder(panel,patientid,time_years)
+  baseline <- panel[state %in% 1:3,.SD[1],by=patientid]
+  baseline[,glycemia_state:=factor(
+    c("Normoglycemia","IFG","T2DM")[state],
+    levels=c("Normoglycemia","IFG","T2DM")
+  )]
+  baseline
+}
+
+format_n <- function(x) format(as.integer(x),big.mark=",",scientific=FALSE,trim=TRUE)
+
+make_linear_flow_plot <- function(flow,title) {
+  require_columns(
+    flow,c("step_order","node_title","node_detail","remaining",
+           "excluded_at_step","branch_detail","fill"),
+    "participant-flow data"
+  )
+  nodes <- data.table::copy(flow)[order(step_order)]
+  nodes[,`:=`(
+    y=rev(seq_len(.N))*1.40,xmin=0.25,xmax=6.15,
+    ymin=rev(seq_len(.N))*1.40-0.50,ymax=rev(seq_len(.N))*1.40+0.50,
+    label=paste0(node_title,"\n",node_detail,"\nn = ",format_n(remaining))
+  )]
+  branches <- nodes[!is.na(excluded_at_step) & excluded_at_step>0,
+    .(y,xmin=6.85,xmax=10.75,ymin=y-0.43,ymax=y+0.43,
+      label=paste0("排除，n = ",format_n(excluded_at_step),"\n",branch_detail))]
+  main_arrows <- if (nrow(nodes)>1L) data.table::data.table(
+    x=3.20,xend=3.20,y=head(nodes$ymin,-1L),yend=tail(nodes$ymax,-1L)
+  ) else data.table::data.table()
+  side_arrows <- if (nrow(branches)) branches[,.(x=6.15,xend=6.85,y,yend=y)]
+    else data.table::data.table()
+  arrows <- data.table::rbindlist(list(main_arrows,side_arrows),fill=TRUE)
+  ggplot2::ggplot() +
+    ggplot2::geom_segment(
+      data=arrows,ggplot2::aes(x=x,y=y,xend=xend,yend=yend),
+      colour="#20364F",linewidth=0.45,
+      arrow=grid::arrow(length=grid::unit(0.09,"inches"),type="closed")
+    ) +
+    ggplot2::geom_rect(
+      data=nodes,ggplot2::aes(xmin=xmin,xmax=xmax,ymin=ymin,ymax=ymax,fill=fill),
+      colour="#20364F",linewidth=0.55
+    ) +
+    ggplot2::geom_rect(
+      data=branches,ggplot2::aes(xmin=xmin,xmax=xmax,ymin=ymin,ymax=ymax),
+      fill="#FFFFFF",colour="#6B7280",linewidth=0.5,linetype="22"
+    ) +
+    ggplot2::geom_text(
+      data=nodes,ggplot2::aes(x=3.20,y=y,label=label),
+      family="sans",fontface="plain",lineheight=1.04,size=3.25,colour="#172B3A"
+    ) +
+    ggplot2::geom_text(
+      data=branches,ggplot2::aes(x=(xmin+xmax)/2,y=y,label=label),
+      family="sans",lineheight=1.03,size=2.85,colour="#172B3A"
+    ) +
+    ggplot2::scale_fill_identity() +
+    ggplot2::coord_cartesian(
+      xlim=c(0.02,10.95),ylim=c(min(nodes$ymin)-0.15,max(nodes$ymax)+0.18),
+      clip="off",expand=FALSE
+    ) +
+    project_labs(title=title) +
+    ggplot2::theme_void(base_family="sans") +
+    ggplot2::theme(
+      plot.title=ggplot2::element_text(face="bold",size=13,hjust=0.5,
+        colour="#172B3A",margin=ggplot2::margin(b=9)),
+      plot.margin=ggplot2::margin(8,8,8,8)
+    )
+}
+
+make_box_diagram <- function(nodes,edges,title,subtitle=NULL,xlim=c(0.1,9.9)) {
+  nodes <- data.table::copy(nodes)
+  if (!"width" %in% names(nodes)) nodes[,width:=4.4]
+  if (!"height" %in% names(nodes)) nodes[,height:=0.94]
+  nodes[,`:=`(
+    xmin=x-width/2,xmax=x+width/2,ymin=y-height/2,ymax=y+height/2,
+    label=paste0(node_title,"\n",node_detail)
+  )]
+  edge_data <- merge(
+    edges,nodes[,.(from=id,x_from=x,ymin_from=ymin)],by="from",all.x=TRUE
+  )
+  edge_data <- merge(
+    edge_data,nodes[,.(to=id,x_to=x,ymax_to=ymax)],by="to",all.x=TRUE
+  )
+  ggplot2::ggplot() +
+    ggplot2::geom_segment(
+      data=edge_data,
+      ggplot2::aes(x=x_from,y=ymin_from,xend=x_to,yend=ymax_to),
+      colour="#315B7D",linewidth=0.62,
+      arrow=grid::arrow(length=grid::unit(0.095,"inches"),type="closed")
+    ) +
+    ggplot2::geom_rect(
+      data=nodes,ggplot2::aes(xmin=xmin,xmax=xmax,ymin=ymin,ymax=ymax,fill=fill),
+      colour="#20364F",linewidth=0.55
+    ) +
+    ggplot2::geom_text(
+      data=nodes,ggplot2::aes(x=x,y=y,label=label),
+      family="sans",lineheight=1.03,size=3.05,colour="#172B3A"
+    ) +
+    ggplot2::scale_fill_identity() +
+    ggplot2::coord_cartesian(xlim=xlim,ylim=c(0.20,7.15),clip="off") +
+    project_labs(title=title,subtitle=subtitle) +
+    ggplot2::theme_void(base_family="sans") +
+    ggplot2::theme(
+      plot.title=ggplot2::element_text(face="bold",size=13.2,hjust=0.5,
+        colour="#172B3A",margin=ggplot2::margin(b=4)),
+      plot.subtitle=ggplot2::element_text(size=9.8,hjust=0.5,
+        colour="#40566D",margin=ggplot2::margin(b=8)),
+      plot.margin=ggplot2::margin(8,8,8,8)
+    )
+}
+
+save_plot <- function(plot,filename,config,width,height) {
+  ggplot2::ggsave(
+    file.path(config$paths$results_dir,"figures",filename),plot,
+    width=width,height=height,dpi=600,bg="white"
+  )
+}
+
+create_baseline_output <- function(data,label,file_stub,config) {
+  data <- data.table::copy(data.table::as.data.table(data))
+  variables <- intersect(c(
+    "age","sex","liver_status","bmi","waist","sbp","dbp","hypertension",
+    "fpg","tg","total_cholesterol","ldl_c","hdl_c","alt","ast","ggt",
+    "creatinine","egfr"
+  ),names(data))
+  unsupported <- variables[vapply(variables, function(v) all(is.na(data[[v]])), logical(1))]
+  if (length(unsupported)) {
+    cat("\n本数据不提供以下指标，未纳入描述表：", paste(unsupported, collapse=", "), "。\n")
+    variables <- setdiff(variables, unsupported)
+  }
+  factors <- intersect(c("sex","liver_status","hypertension"),variables)
+  continuous <- setdiff(variables,factors)
+  require_columns(data,c("glycemia_state",variables),"common baseline table")
+  data[,glycemia_state:=factor(as.character(glycemia_state),
+    levels=c("Normoglycemia","IFG","T2DM"))]
+  prespecified_nonnormal <- intersect(
+    c("bmi","waist","sbp","dbp","fpg","tg","alt","ast","ggt","creatinine"),
+    continuous
+  )
+  decisions <- data.table::rbindlist(lapply(continuous,function(variable) {
+    values <- data[[variable]][is.finite(data[[variable]])]
+    n <- length(values)
+    mean_value <- if (n) mean(values) else NA_real_
+    sd_value <- if (n>1L) stats::sd(values) else NA_real_
+    skewness <- if (n>2L && is.finite(sd_value) && sd_value>0) {
+      mean((values-mean_value)^3)/(sd_value^3)
+    } else NA_real_
+    use_median <- if (identical(BASELINE_CONTINUOUS_SUMMARY_MODE,"prespecified")) {
+      variable %chin% prespecified_nonnormal
+    } else is.finite(skewness) && abs(skewness)>=1
+    data.table::data.table(
+      variable,n_nonmissing=n,skewness,
+      summary_method=if (use_median) "Median [IQR]" else "Mean (SD)",
+      decision_rule=if (identical(BASELINE_CONTINUOUS_SUMMARY_MODE,"prespecified")) {
+        "Clinical prespecification"
+      } else "Median [IQR] when pooled absolute skewness >= 1"
+    )
+  }),fill=TRUE)
+  nonnormal <- decisions[summary_method=="Median [IQR]",variable]
+  table_one <- tableone::CreateTableOne(
+    vars=variables,strata="glycemia_state",data=as.data.frame(data),
+    factorVars=factors,includeNA=TRUE,test=FALSE,smd=TRUE,addOverall=TRUE
+  )
+  printed <- print(
+    table_one,nonnormal=nonnormal,quote=FALSE,noSpaces=TRUE,
+    printToggle=FALSE,smd=TRUE,missing=TRUE
+  )
+  output <- data.table::as.data.table(printed,keep.rownames="Variable/level")
+  missingness <- data.table::rbindlist(lapply(variables,function(variable) {
+    data[,.(variable=variable,n=.N,missing=sum(is.na(get(variable))),
+           missing_percent=100*mean(is.na(get(variable)))),by=glycemia_state]
+  }))
+  save_csv_utf8(output,file.path(config$paths$results_dir,"tables",paste0(file_stub,".csv")))
+  save_csv_utf8(decisions,file.path(config$paths$results_dir,"tables",
+                                    paste0(file_stub,"_continuous_summary_decisions.csv")))
+  save_csv_utf8(missingness,file.path(config$paths$results_dir,"tables",
+                                      paste0(file_stub,"_missingness.csv")))
+  cat("\n\n### ",label,"\n\n",sep="")
+  print(html_table(decisions,paste0(label,"：连续变量汇总方式审计"),height="390px"))
+  print(html_table(output,label,height="640px"))
+  print(html_table(missingness,paste0(label,"：变量缺失"),height="460px"))
+  invisible(output)
+}
+```
+
+## 共同基线与完整纳排流程
+
+```{r common-baseline-and-flow, results='asis', fig.width=11.4, fig.height=8.0, out.width='98%', fig.align='center'}
+main <- function() {
+  assert_packages(c("data.table","tableone","ggplot2","patchwork"))
+  config <- load_analysis_config()
+  ensure_result_dirs(config)
+  glycemia_specification <- selected_glycemia_state_definition(config)
+  paths <- list(
+    clean=config$paths$tongren_long_clean_rds,
+    content1=cohort_path(config,"content1"), binary=cohort_path(config,"binary"),
+    dynamic=cohort_path(config,"dynamic")
+  )
+  missing_paths <- unlist(paths)[!file.exists(unlist(paths))]
+  if (length(missing_paths)) stop(
+    "缺少项目数据集，请重跑建库。缺失：",
+    paste(basename(missing_paths),collapse=", ")
+  )
+
+  content1_object <- readRDS(paths$content1)
+  content1_panel <- normalize_hsi_column_names(data.table::as.data.table(content1_object))
+  binary_panel <- normalize_hsi_column_names(data.table::as.data.table(readRDS(paths$binary)))
+  dynamic_panel <- normalize_hsi_column_names(data.table::as.data.table(readRDS(paths$dynamic)))
+  if (!identical(attr(content1_object,"glycemia_state_definition_key"),
+                 glycemia_specification$key)) {
+    stop("内容一面板的糖代谢定义与当前配置不一致，请先重跑 03。")
+  }
+  common_baseline <- first_exact_baseline(content1_panel)
+  baseline_n <- data.table::uniqueN(common_baseline$patientid)
+
+  clean <- normalize_hsi_column_names(load_exposure_visits(paths$clean,config))
+  clean <- apply_ckd_analysis_aliases(clean,config)
+  clean <- apply_tongren_glycemia_state_definition(clean,config)
+  data.table::setorder(clean,patientid,exam_date)
+  clean[,`:=`(
+    adult_visit=!is.na(age) & age>=config$definitions$adult_age_min,
+    renal_normal_visit=!is.na(age) & age>=config$definitions$adult_age_min &
+      !ckd_analysis_absorbed & ckd_analysis_single_visit %in% FALSE,
+    valid_followup_state=ckd_analysis_absorbed %in% TRUE | !is.na(glycemia_state)
+  )]
+  clean[,`:=`(
+    glycemia_candidate=renal_normal_visit & !is.na(glycemia_state),
+    common_baseline_candidate=renal_normal_visit & !is.na(glycemia_state) & !is.na(liver_status)
+  )]
+  clean[,later_valid_visit:=rev(cummax(rev(data.table::shift(
+    valid_followup_state,type="lead",fill=FALSE
+  ))))>0,by=patientid]
+  if (isTRUE(config$definitions$supports_death)) {
+    clean[death_within_followup(exam_date, death_date, config), later_valid_visit := TRUE]
+  }
+  person_flags <- clean[,.(
+    adult=any(adult_visit),renal_normal=any(renal_normal_visit),
+    glycemia=any(glycemia_candidate),liver_status_joint=any(common_baseline_candidate),
+    final=any(common_baseline_candidate & later_valid_visit)
+  ),by=patientid]
+  counts <- c(
+    clean=nrow(person_flags),adult=sum(person_flags$adult),
+    renal=sum(person_flags$renal_normal),glycemia=sum(person_flags$glycemia),
+    liver_status=sum(person_flags$liver_status_joint),final=sum(person_flags$final)
+  )
+  if (counts[["final"]] != baseline_n) stop("重算纳排人数与内容一面板不一致。")
+
+  content1_flow <- data.table::data.table(
+    step_order=1:6,
+    node_title=c(
+      "合作方完整纵向队列","至少一次成人体检",
+      "至少一次结局前肾功能正常访视",
+      "同次访视糖代谢状态可判定",
+      "同次访视 liver status 可判定",
+      "内容一/内容二二分类共同基线"
+    ),
+    node_detail=c(
+      "完成字段映射、身份关联及日期排序",
+      paste0("年龄 ≥ ",config$definitions$adult_age_min," 岁"),
+      "尚未进入 CKD 吸收态",
+      paste0(glycemia_specification$label," 可分类"),
+      "基于超声或合作方定义；不插补暴露",
+      "首次合格访视为时间零点，后续有效访视，或末次体检后2年内的死亡"
+    ),
+    remaining=as.integer(counts),
+    excluded_at_step=c(NA_integer_,-diff(as.integer(counts))),
+    branch_detail=c(
+      NA,"无成人体检","无成人期、结局前肾功能正常访视",
+      "候选基线的 FPG/糖代谢状态均不可判定",
+      "糖代谢合格访视的 liver status 均不可判定",
+      "首次合格基线后无有效访视，且2年内无死亡"
+    ),
+    fill=c(rep("#FFFFFF",5),"#E8F1F8")
+  )
+  save_csv_utf8(content1_flow,file.path(config$paths$results_dir,"tables",
+                                        "table1_content1_participant_flow.csv"))
+  p_flow1 <- make_linear_flow_plot(
+    content1_flow,"研究内容一：完整参与者纳入与排除流程"
+  )
+
+  binary_defined_n <- binary_final_n <- uniqueN(binary_panel$patientid)
+  dynamic_defined_n <- dynamic_final_n <- uniqueN(dynamic_panel$patientid)
+
+  content2_flow <- data.table::data.table(
+    analysis=c(
+      "Shared source","Binary main","Binary main","Binary main",
+      "Four-category main","Four-category main","Four-category main"
+    ),
+    step=c(
+      "Common baseline","Single-visit liver status defined","Binary analysis set","Observed age/sex; no MI",
+      "Two liver status records available","Four-category dynamic exposure defined","Dynamic analysis set"
+    ),
+    count=as.integer(c(
+      baseline_n,baseline_n,binary_final_n,binary_final_n,
+      baseline_n,
+      dynamic_defined_n,dynamic_final_n
+    )),
+    excluded_from_previous=as.integer(c(
+      NA,0,baseline_n-binary_final_n,0,NA,
+      baseline_n-dynamic_defined_n,
+      dynamic_defined_n-dynamic_final_n
+    )),
+    note=c(
+      "Same participants/date as Content 1",
+      "One observed liver status is sufficient",
+      "Structural state/exposure sequence retained",
+      "One observed panel; age/sex estimated separately by transition; no MI",
+      "Starts from the Content 1 eligible panel",
+      "Stable no liver status/incident/remission/persistent from adjacent observed visits; no bridging",
+      "Structural state/exposure sequence retained"
+    )
+  )
+  save_csv_utf8(content2_flow,file.path(config$paths$results_dir,"tables",
+                                        "table1_content2_two_main_analyses_flow.csv"))
+  flow2_nodes <- data.table::data.table(
+    id=c("source","binary","binary_final","dynamic","dynamic_final"),
+    x=c(5,2.55,2.55,7.45,7.45),y=c(6.45,4.75,2.90,4.75,2.90),
+    width=c(4.5,4.2,4.2,4.2,4.2),height=c(0.95,1.15,1.15,1.15,1.15),
+    node_title=c(
+      "内容一/二分类共同基线",
+      "主分析 A：单次 liver status 无/有",
+      "二分类模型分析集",
+      "主分析 B：相邻两次 liver status 记录",
+      "四分类动态 liver status 模型分析集"
+    ),
+    node_detail=c(
+      paste0("n = ",format_n(baseline_n)),
+      paste0("不需要第二次暴露记录\nn = ",format_n(baseline_n)),
+      paste0("n = ",format_n(binary_final_n),
+             "；结构不完整排除 = ",format_n(baseline_n-binary_final_n)),
+      paste0("相邻记录定义持续无/发生/缓解/持续\nn = ",format_n(dynamic_defined_n)),
+      paste0("n = ",format_n(dynamic_final_n),
+             "；定义后结构不完整排除 = ",
+             format_n(dynamic_defined_n-dynamic_final_n))
+    ),
+    fill=c("#E8F1F8","#FFF3D6","#E9F4EC","#FDE9E7","#E9F4EC")
+  )
+  flow2_edges <- data.table::data.table(
+    from=c("source","source","binary","dynamic"),
+    to=c("binary","dynamic","binary_final","dynamic_final")
+  )
+  p_flow2 <- make_box_diagram(
+    flow2_nodes,flow2_edges,"研究内容二：两条并列主分析的纳排流程",
+    "二分类与四分类都是主分析；暴露记录要求不同"
+  )
+  save_plot(p_flow1,"table1_content1_participant_flow.png",config,10.8,8.5)
+  save_plot(p_flow2,"table1_content2_two_main_analyses_flow.png",config,11.0,7.4)
+  combined_flow <- p_flow1 / p_flow2 + patchwork::plot_annotation(
+    title="内容一与内容二的参与者纳排总览",
+    theme=ggplot2::theme(plot.title=ggplot2::element_text(
+      family="sans",face="bold",size=15,hjust=0.5,colour="#172B3A"
+    ))
+  )
+  save_plot(combined_flow,"table1_content1_content2_combined_flow.png",config,11.8,15.2)
+  cat("\n\n### 内容一纳排流程\n\n")
+  print(p_flow1)
+  cat("\n\n每名参与者只在首个未通过的步骤中计入排除，上图排除理由互斥且可逐步对账。\n\n")
+  cat("\n\n### 内容二两条主分析流程\n\n")
+  print(p_flow2)
+  print(html_table(content2_flow,"内容二两条主分析的人数对账",height="380px"))
+
+  cat("\n\n## 内容一和内容二二分类的共同基线特征\n\n")
+  create_baseline_output(
+    common_baseline,"表1：内容一与内容二二分类共同基线特征",
+    "table1_content1_content2_common_baseline_by_glycemia",config
+  )
+
+}
+main()
+```

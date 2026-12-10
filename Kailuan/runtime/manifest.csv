@@ -1,0 +1,3 @@
+File,SHA256,MD5,Bytes,URL
+runtime/R-4.5.3-win.exe,768ae31bb0b6056def5b1a9789a7dc49306bd037d69b0a99cdd90183aa0c1a31,7750801cb615cb463a8c027cf8fbf1dd,90616928,https://cran.r-project.org/bin/windows/base/old/4.5.3/R-4.5.3-win.exe
+runtime/pandoc-3.6.4-windows-x86_64.zip,a9e5feb3d56d2fb0e3e765d1c33b8ee6b72e6963d7de31504edeec8cd1be34b1,dc9db0074eb4a1d0771c029f825de473,37790321,https://github.com/jgm/pandoc/releases/download/3.6.4/pandoc-3.6.4-windows-x86_64.zip

@@ -1,0 +1,2105 @@
+---
+title: "主分析 SLD · 开滦队列（三）：含区间删失的连续时间多状态 Markov 模型"
+author: "沙婉秋"
+date: "`r format(Sys.Date(), '%Y-%m-%d')`"
+output:
+  html_document:
+    css: report_style.css
+    toc: true
+    toc_float:
+      collapsed: true
+    toc_depth: 2
+    number_sections: true
+    code_folding: hide
+    df_print: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, error = FALSE)
+options(stringsAsFactors = FALSE, scipen = 999)
+suppressPackageStartupMessages(library(data.table))
+PROJECT_ROOT_RMD <- normalizePath(dirname(knitr::current_input(dir = TRUE)))
+knitr::opts_knit$set(root.dir = PROJECT_ROOT_RMD)
+source(file.path(PROJECT_ROOT_RMD, "functions.R"), local = TRUE)
+source(file.path(PROJECT_ROOT_RMD, "cohorts.R"), local = TRUE)
+source(file.path(PROJECT_ROOT_RMD, "boot_extend.R"), local = TRUE, encoding = "UTF-8")
+field_set_stage_recipes(PROJECT_ROOT_RMD, "03")
+CONFIG_AT_START <- load_analysis_config(PROJECT_ROOT_RMD)
+RUN_SCRATCH_PATH <- configure_report_run(CONFIG_AT_START, "content1_markov")
+```
+
+## Model specification and constraints
+
+开滦模型纳入 S1 正常血糖、S2 IFG、S3 T2DM、S4 CKD 和 S5 死亡。保留既定疾病路径 q12、q21、q13、q23、q14、q24、q34，并纳入 q15、q25、q35 死亡竞争路径；主分析使用单次 FPG 6.1 mmol/L 下限，阈值敏感性使用 5.6 mmol/L 下限，两者均`r if (isTRUE(CONFIG_AT_START$kailuan$INCLUDE_Q13)) "估计 q13（S1→S3 直接转移）" else "固定 q13=0"`。S1–S4 按体检面板观察，转移时点保持区间删失（`obstype=1`）；死亡日期精确已知（`obstype=3`），死亡前瞬间的糖代谢状态未知。S4和S5均为吸收终点，首次CKD后停止模型随访。随访终点为首次CKD、死亡、失访或2023-12-31。死亡在末次有效体检后2年内发生才计为竞争死亡；超过2年视为失访，在末次有效体检删失；两者均未发生者同样在末次有效体检删失。CKD定义保留配置选择。所有时间均由实际访视/死亡日期计算，不按两年一次补齐。时间分段的断点由主分析前的比较选定（见阶段6）；5年和10年风险均估计，超过实际观察支持时另作标记。
+
+两种模型均可估计时按原嵌套似然比检验选择。齐性模型未通过数值检查时，采用通过检查的8年分段模型，LRT记为未进行。
+
+# 阶段 1：读取配置并建立纵向分析面板
+
+本阶段锁定肾结局、糖代谢状态定义及与之成对的 q13 规则，随后建立含粗化肾状态的区间删失面板。若定义与缓存不一致，后续阶段不会继续。
+
+```{r content1-panel-and-definitions, results='asis'}
+assert_packages(c("data.table", "msm", "ggplot2", "scales", "survival", "patchwork"))
+config <- load_analysis_config()
+skip_content1_sensitivities <- FALSE
+assert_tongren_stages_allowed(config, "03")
+config$ckd_endpoint$sensitivity_keys <- intersect(config$ckd_endpoint$sensitivity_keys, "confirmed_protocol")
+ckd_specification <- selected_ckd_endpoint(config)
+glycemia_specification <- selected_glycemia_state_definition(config)
+require_confirmed_value(config$model$pci_confirmed, "piecewise-constant intensity plan")
+if (!is.logical(config$model$pci_confirmed) || length(config$model$pci_confirmed) != 1) {
+  stop("pci_confirmed must be one logical value.")
+}
+if (isTRUE(config$model$pci_confirmed) && (
+    any(!is.finite(config$model$pci_cutpoints_years)) ||
+    any(config$model$pci_cutpoints_years <= 0) ||
+    is.unsorted(config$model$pci_cutpoints_years, strictly = TRUE))) {
+  stop("pci_cutpoints_years must contain positive, strictly increasing cutpoints.")
+}
+ensure_result_dirs(config)
+
+input <- config$paths$tongren_long_clean_rds
+if (!file.exists(input)) stop("请先运行开滦数据导入与接口核验步骤。")
+data <- normalize_hsi_column_names(load_exposure_visits(input,config))
+data <- apply_ckd_analysis_aliases(data, config)
+require_columns(data, c(
+  "patientid", "exam_date", "age", "glycemia_state", "liver_status", "egfr",
+  "ckd_analysis_single_visit", "ckd_analysis_event", "ckd_analysis_absorbed",
+  "ckd_analysis_state_observed", "death_date"
+), "clean Kailuan data")
+data <- apply_content1_glycemia_state_definition(data, config)
+panel <- readRDS(cohort_path(config,"content1"))
+attr(panel, "ckd_endpoint_key") <- ckd_specification$key
+attr(panel, "ckd_endpoint_label") <- ckd_specification$label
+attr(panel, "glycemia_state_definition_key") <- glycemia_specification$key
+attr(panel, "glycemia_state_definition_label") <- glycemia_specification$label
+
+
+glycemia_definition_record <- data.table::data.table(
+  definition_key = glycemia_specification$key,
+  definition = glycemia_specification$label,
+  analytic_role = glycemia_specification$analytic_role,
+  include_q13 = glycemia_specification$include_q13,
+  q13_decision_reason = glycemia_specification$q13_reason,
+  isolated_single_visit_ifg_reclassified_as_normoglycemia =
+    isTRUE(glycemia_specification$requires_confirmation)
+)
+glycemia_reclassification <- data[, .N, by = .(
+  single_fpg_state = glycemia_state_single_fpg,
+  analysis_state = glycemia_state
+)][order(single_fpg_state, analysis_state)]
+save_csv_utf8(glycemia_definition_record, file.path(
+  config$paths$results_dir, "tables", "content1_glycemia_state_definition.csv"
+))
+save_csv_utf8(glycemia_reclassification, file.path(
+  config$paths$results_dir, "tables", "content1_glycemia_state_reclassification.csv"
+))
+
+qmatrix <- make_qmatrix(
+  glycemia_specification$include_q13,
+  include_death = config$definitions$supports_death
+)
+pci_period_levels <- model_timeperiod_levels(config$model$pci_cutpoints_years)
+pci_period_labels <- model_timeperiod_labels(config$model$pci_cutpoints_years)
+allowed_transition_codes <- paste0(
+  "q", gsub("-", "", allowed_transition_names(qmatrix), fixed = TRUE)
+)
+state_dictionary <- data.table::data.table(
+  state = paste0("S", seq_len(nrow(qmatrix))),
+  meaning = c("Normoglycemia", "IFG", "T2DM", ckd_specification$label,
+    if (nrow(qmatrix) == 5L) "Death (exact date)"),
+  role = c(rep("Transient", 3), rep("Absorbing", nrow(qmatrix) - 3L))
+)
+transition_dictionary <- data.table::data.table(
+  transition = c("q12", "q21", "q13", "q23", "q14", "q24", "q34", "q15", "q25", "q35"),
+  from = c("S1", "S2", "S1", "S2", "S1", "S2", "S3", "S1", "S2", "S3"),
+  to = c("S2", "S1", "S3", "S3", "S4", "S4", "S4", "S5", "S5", "S5"),
+  interpretation = c(
+    "Normoglycemia to IFG", "IFG to normoglycemia",
+    "Normoglycemia directly to T2DM", "IFG to T2DM",
+    "Normoglycemia to CKD", "IFG to CKD", "T2DM to CKD",
+    "Normoglycemia to death", "IFG to death", "T2DM to death"
+  )
+)[transition %chin% allowed_transition_codes]
+save_csv_utf8(state_dictionary, file.path(
+  config$paths$results_dir, "tables", "content1_state_dictionary.csv"
+))
+save_csv_utf8(transition_dictionary, file.path(
+  config$paths$results_dir, "tables", "content1_transition_dictionary.csv"
+))
+
+run_configuration <- data.table::data.table(
+  item = c("CKD endpoint", "Endpoint wording", "Glycemia-state definition", "q13 rule", "Panel persons", "Panel rows"),
+  value = c(
+    ckd_specification$label,
+    if (isTRUE(ckd_specification$requires_two_abnormal_assessments)) {
+      "CKD confirmed by two abnormal assessments at least 90 days apart"
+    } else {
+      "CKD based on any observed eGFR<60 or dipstick>=2+; persistence for at least 90 days is not required for this selectable endpoint"
+    },
+    glycemia_specification$label,
+    if (glycemia_specification$include_q13) "Estimated" else "Fixed at zero",
+    format(data.table::uniqueN(panel$patientid), big.mark = ","),
+    format(nrow(panel), big.mark = ",")
+  )
+)
+print(html_table(run_configuration, "本次运行配置与面板规模", height = "250px"))
+print(html_table(
+  ckd_endpoint_registry_table(config),
+  "CKD定义登记（主分析、保留敏感性与不运行历史定义分别标记）", height = "300px"
+))
+print(html_table(state_dictionary, "开滦状态定义（含精确死亡竞争事件）", height = "240px"))
+print(html_table(
+  glycemia_definition_record, "糖代谢定义与 q13 成对规则", height = "220px"
+))
+print(html_table(
+  glycemia_reclassification, "单次 FPG 与当前分析定义的访视级重分类", height = "260px"
+))
+print(html_table(
+  transition_dictionary, "本次 Q 矩阵允许的转移", height = "320px"
+))
+```
+
+# 阶段 2：结局进入分析的资格审计
+
+每一段资格代码后立即展示互斥排除原因、无明确正常肾访视的细分，以及对应流程图。
+
+```{r content1-endpoint-eligibility, fig.width=10.4, fig.height=5.7, results='asis'}
+confirmed_ids <- data[ckd_analysis_event %in% TRUE, unique(patientid)]
+confirmed_audit <- data[patientid %chin% confirmed_ids]
+confirmed_audit[, ckd_onset_date := min(exam_date[ckd_analysis_event %in% TRUE]),
+                by = patientid]
+confirmed_audit[, before_ckd_onset := exam_date < ckd_onset_date]
+confirmed_audit[, definite_normal_before_ckd := before_ckd_onset &
+  ckd_analysis_single_visit %in% FALSE]
+confirmed_persons <- confirmed_audit[, .(
+  has_prior_examination = any(before_ckd_onset),
+  has_definite_normal = any(definite_normal_before_ckd),
+  has_adult_normal = any(definite_normal_before_ckd & age >= config$definitions$adult_age_min),
+  has_glycemia = any(definite_normal_before_ckd &
+    age >= config$definitions$adult_age_min & !is.na(glycemia_state)),
+  has_liver_status = any(definite_normal_before_ckd &
+    age >= config$definitions$adult_age_min & !is.na(glycemia_state) & !is.na(liver_status))
+), by = patientid]
+confirmed_persons[, exclusion_reason := data.table::fcase(
+  !has_prior_examination,
+  "No examination before first CKD-defining visit",
+  !has_definite_normal,
+  "No definite renal-normal visit before CKD onset",
+  !has_adult_normal,
+  "No adult renal-normal visit before CKD onset",
+  !has_glycemia,
+  "Glycemic state unavailable at eligible pre-CKD visit",
+  !has_liver_status,
+  "liver status proxy unavailable at eligible pre-CKD visit",
+  default = "Eligible pre-CKD baseline and endpoint retained"
+)]
+ckd_baseline_eligibility <- confirmed_persons[, .(persons = .N), by = exclusion_reason]
+ckd_baseline_eligibility[, percent_of_ckd_endpoint_persons :=
+  100 * persons / sum(persons)]
+data.table::setorder(ckd_baseline_eligibility, -persons)
+save_csv_utf8(ckd_baseline_eligibility, file.path(
+  config$paths$results_dir, "tables", "content1_ckd_endpoint_eligibility_reasons.csv"
+))
+no_normal_ids <- confirmed_persons[has_definite_normal == FALSE &
+  has_prior_examination == TRUE, patientid]
+no_normal_audit <- confirmed_audit[
+  patientid %chin% no_normal_ids & before_ckd_onset == TRUE
+][, .(
+  any_single_abnormal = any(ckd_analysis_single_visit %in% TRUE),
+  all_egfr_missing = all(is.na(egfr)),
+  any_egfr_normal = any(egfr >= config$definitions$ckd_egfr_cutoff, na.rm = TRUE),
+  all_urine_missing = all(is.na(urine_protein_ge2))
+), by = patientid]
+no_normal_audit[, detail := data.table::fcase(
+  any_single_abnormal,
+  "Prior CKD and no fully negative visit",
+  any_egfr_normal & all_urine_missing,
+  "eGFR normal but urine protein unavailable",
+  all_egfr_missing,
+  "eGFR and urine information insufficient",
+  default = "Mixed incomplete renal measurements"
+)]
+renal_no_normal_detail <- no_normal_audit[, .(persons = .N), by = detail][order(-persons)]
+save_csv_utf8(renal_no_normal_detail, file.path(
+  config$paths$results_dir, "tables", "content1_no_normal_baseline_detail.csv"
+))
+ckd_eligibility_plot_data <- data.table::copy(ckd_baseline_eligibility)
+ckd_eligibility_plot_data[, exclusion_reason := factor(
+  exclusion_reason, levels = rev(exclusion_reason)
+)]
+ckd_eligibility_plot <- ggplot2::ggplot(
+  ckd_eligibility_plot_data,
+  ggplot2::aes(persons, exclusion_reason,
+               color = exclusion_reason == "Eligible pre-CKD baseline and endpoint retained")
+) +
+  ggplot2::geom_segment(
+    ggplot2::aes(x = 0, xend = persons, yend = exclusion_reason),
+    color = "#DCE4E9", linewidth = 1.1
+  ) +
+  ggplot2::geom_point(size = 4.0) +
+  ggplot2::geom_text(
+    ggplot2::aes(label = paste0(persons, " (", sprintf("%.1f", percent_of_ckd_endpoint_persons), "%)")),
+    hjust = -0.18, color = "#243746", size = 3.6
+  ) +
+  ggplot2::scale_color_manual(values = c(
+    `TRUE` = PROJECT_COLORS[["navy"]], `FALSE` = PROJECT_COLORS[["vermilion"]]
+  )) +
+  ggplot2::scale_x_continuous(expand = ggplot2::expansion(mult = c(0, 0.20))) +
+  project_labs(
+    title = "Why selected CKD endpoints do or do not enter the incident cohort",
+    subtitle = ckd_specification$label,
+    x = "Participants", y = NULL
+  ) + theme_project() + ggplot2::theme(legend.position = "none")
+ggplot2::ggsave(
+  file.path(config$paths$results_dir, "figures", "content1_ckd_endpoint_eligibility.png"),
+  ckd_eligibility_plot, width = 10.4, height = 5.7, dpi = 360, bg = "white"
+)
+
+print(html_table(
+  ckd_baseline_eligibility, "CKD 结局进入新发分析的互斥原因", height = "320px"
+))
+print(html_table(
+  renal_no_normal_detail, "结局前无明确正常肾访视者的细分", height = "240px"
+))
+print(ckd_eligibility_plot)
+```
+
+# 阶段 3：首次随访糖代谢轨迹的 landmark 描述
+
+相邻计划轮次为主图，按每人的基线轮次取下一轮；允许跨轮的敏感性图取基线后首次可分组的体检。两图均从分组体检当天起算，仅纳入当日可确认无 CKD 且之后有正随访时间的人。图下的间隔为基线至分组体检的实际年数。跨轮百分比的分母为本轨迹组入图人数。曲线沿用 1 − Kaplan–Meier，死亡按删失处理，阴影为 95% 置信区间。S3 延续既往糖尿病状态。两个切点、两种轮次规则和三个基线分图使用相同坐标范围，横轴显示分组后 0–10 年。每个切点导出 8 张轨迹图。首次可用体检可顺延过肾状态不明的记录，原第二条面板记录的 S1 分析也单独保留。跨轮核查以本次 06 表中存在的体检记录为准。
+
+```{r content1-landmark-trajectories, echo=FALSE, out.width='100%'}
+source(file.path(PROJECT_ROOT_RMD, "landmark.R"), local = TRUE, encoding = "UTF-8")
+landmark_results <- render_landmark_definitions(config, data, function(definition) {
+  if (identical(definition, config$glycemia_state$primary_key)) return(panel)
+  cfg <- config
+  cfg$glycemia_state$primary_key <- definition
+  readRDS(cohort_path(cfg, "content1"))
+})
+knitr::include_graphics(unname(unlist(lapply(landmark_results, `[[`, "figures"))), rel_path = FALSE)
+```
+
+```{r content1-landmark-tables, results='asis'}
+for (res in landmark_results) {
+  display <- res$groups[, .(rule, trajectory, persons, subsequent_ckd, person_years,
+    rate_per_1000_person_years, interval_median_years, interval_p25_years, interval_p75_years,
+    skipped_persons, skipped_percent, skipped_next_wave_recorded, skipped_next_wave_no_record,
+    skipped_any_intermediate_record, skipped_no_intermediate_record)]
+  print(html_table(display, sprintf("IFG %.1f mmol/L：各轨迹组后续 CKD、两次体检间隔及跨轮记录",
+    res$groups$ifg_cutoff[1L]), height = "400px"))
+}
+```
+
+# 阶段 4：SLD 动态的区间描述
+
+```{r content1-liver_status-dynamics, fig.width=8.6, fig.height=5.2, results='asis'}
+# 方案要求的 liver status 动态描述：风险集由区间起始状态决定。
+# 必须在每人完整、已排序的访视序列上先 shift 日期；若先筛选
+# liver status 可判定行，会丢掉每人第一个有效区间，并可跨过缺失访视连接日期。
+data.table::setorder(data, patientid, exam_date)
+dynamic_intervals <- data[, .(
+  interval_years =
+    as.numeric(exam_date - data.table::shift(exam_date)) / 365.25,
+  interval_start = data.table::shift(exam_date), interval_end = exam_date,
+  previous_liver_status, liver_status, liver_status_dynamic
+), by = patientid][
+  !is.na(previous_liver_status) & !is.na(liver_status) &
+    is.finite(interval_years) & interval_years > 0
+]
+# Analysis set only: both visits lie between baseline and the first CKD or last panel visit.
+analysis_window <- panel[state != 5L, .(
+  window_start = min(exam_date), window_end = max(exam_date)
+), by = patientid]
+dynamic_intervals <- dynamic_intervals[analysis_window, on = "patientid", nomatch = NULL][
+  interval_start >= window_start & interval_end <= window_end
+]
+dynamic_intervals[, start_status := data.table::fifelse(
+  previous_liver_status, "liver status", "No liver status"
+)]
+start_risk_time <- dynamic_intervals[, .(
+  start_risk_persons = data.table::uniqueN(patientid),
+  start_risk_person_years = sum(interval_years)
+), by = start_status]
+liver_status_dynamics <- dynamic_intervals[, .(
+  intervals = .N,
+  persons = data.table::uniqueN(patientid),
+  person_years = sum(interval_years)
+), by = .(start_status, liver_status_dynamic)]
+liver_status_dynamics <- start_risk_time[liver_status_dynamics, on = "start_status"]
+liver_status_dynamics[, proportion_percent := 100 * intervals / sum(intervals), by = start_status]
+# 发生率/缓解率的分母分别是全部“起始无 liver status”/“起始 liver status”
+# 的风险人时；稳定/持续单元格不定义为事件率。
+liver_status_dynamics[, crude_event_rate_per_1000_person_years := data.table::fifelse(
+  liver_status_dynamic %chin% c("Incident liver status", "liver status remission"),
+  1000 * intervals / start_risk_person_years,
+  NA_real_
+)]
+save_csv_utf8(liver_status_dynamics, file.path(
+  config$paths$results_dir, "tables", "content1_liver_status_dynamic_intervals.csv"
+))
+liver_status_dynamic_plot_data <- data.table::copy(liver_status_dynamics)
+liver_status_dynamic_plot_data[, end_status := data.table::fcase(
+  liver_status_dynamic %chin% c("Stable no liver status", "liver status remission"), "No liver status",
+  liver_status_dynamic %chin% c("Incident liver status", "Persistent liver status"), "liver status"
+)]
+liver_status_dynamic_plot_data[, `:=`(
+  start_status = factor(start_status, levels = c("liver status", "No liver status"), labels = c("SLD", "No SLD")),
+  end_status = factor(end_status, levels = c("No liver status", "liver status"), labels = c("No SLD", "SLD")),
+  label_color = ifelse(proportion_percent >= 55, "white", "#172B3A")
+)]
+liver_status_dynamic_plot <- ggplot2::ggplot(
+  liver_status_dynamic_plot_data,
+  ggplot2::aes(end_status, start_status, fill = proportion_percent)
+) +
+  ggplot2::geom_tile(color = "white", linewidth = 1.5) +
+  ggplot2::geom_text(
+    ggplot2::aes(label = paste0(
+      scales::comma(intervals), " intervals\n",
+      sprintf("%.1f%%", proportion_percent), " | ",
+      sprintf("%.0f PY", person_years)
+    ), color = label_color),
+    lineheight = 1.12, size = 3.5
+  ) +
+  ggplot2::scale_color_identity() +
+  ggplot2::scale_fill_gradientn(
+    colours = c("#F1F5F7", "#8EB2C5", PROJECT_COLORS[["navy"]]),
+    name = "Within-start\nintervals (%)"
+  ) +
+  project_labs(
+    title = "Observed longitudinal changes in ultrasound-based liver status",
+    subtitle = sprintf(paste0("Analysis set: %s participants, of whom %s contributed %s between-visit intervals\n",
+      "Cells show intervals, percentages within starting status, and person-years (PY)"),
+      scales::comma(data.table::uniqueN(panel$patientid)),
+      scales::comma(data.table::uniqueN(dynamic_intervals$patientid)), scales::comma(nrow(dynamic_intervals))),
+    x = "Status at interval end", y = "Status at interval start"
+  ) +
+  theme_project() + ggplot2::theme(panel.grid = ggplot2::element_blank())
+ggplot2::ggsave(
+  file.path(config$paths$results_dir, "figures", "content1_liver_status_dynamic_intervals.png"),
+  liver_status_dynamic_plot, width = 8.6, height = 5.2, dpi = 320, bg = "white"
+)
+
+print(html_table(liver_status_dynamics, "liver status的区间动态变化", height = "340px"))
+cat(paste0(
+  "<p><em>仅含内容一分析集：相邻两次体检均在基线至首次 CKD 或末次有效体检之间，且两次肝脏状态均已知。粗发生率和粗缓解率分别使用所有起始无 liver status ",
+  "和所有起始 liver status 区间的人时作为分母；稳定/持续行的事件率留空。</em></p>"
+))
+print(liver_status_dynamic_plot)
+```
+
+# 阶段 5：转移结构与相邻观察支持
+
+这里展示的是观察到的相邻状态组合，不把相邻访视间的变化误当作精确转移时点。
+
+```{r content1-transition-support, fig.width=9.2, fig.height=5.8, results='asis'}
+transition_plot <- plot_transition_structure(qmatrix)
+ggplot2::ggsave(
+  file.path(config$paths$results_dir, "figures", "content1_transition_structure.png"),
+  transition_plot, width = 9.2, height = 5.5, dpi = 320
+)
+observed_transitions <- observed_pair_counts(panel)
+save_csv_utf8(
+  observed_transitions,
+  file.path(config$paths$results_dir, "tables", "content1_observed_interval_transitions.csv")
+)
+q13_decision_record <- data.table::data.table(
+  glycemia_state_definition_key = glycemia_specification$key,
+  include_q13 = glycemia_specification$include_q13,
+  decision = if (glycemia_specification$include_q13) {
+    "q13 estimated"
+  } else {
+    "q13 fixed at zero"
+  },
+  reason = glycemia_specification$q13_reason
+)
+save_csv_utf8(q13_decision_record, file.path(
+  config$paths$results_dir, "tables", "content1_q13_prespecified_decision.csv"
+))
+
+print(html_table(q13_decision_record, "q13 预设数据支持规则", height = "200px"))
+print(html_table(
+  observed_transitions, "相邻观察状态组合（描述性支持）", height = "340px"
+))
+print(transition_plot)
+```
+
+# 阶段 6：拟合时间齐性与分段常数模型
+
+各模型从五轮 EM 初值用 nlm 拟合一次。解析梯度由矩阵指数的 Fréchet 导数计算，每个入选拟合再与 msm 似然的数值导数核对。模型须通过曲率校正、精修和 Hessian 可靠三项验收；不再比较不同初值。断点先在候选年份中比较对数似然后选定（仅 em5 初值），每个候选在比较时已完成数值验收，选定的拟合直接进入本阶段。本次 SE 一致性阈值为 `r gate_accept_se()`（默认 0.01）。最大绝对梯度单列报告。
+
+标准误来源：msm 默认用 nlm 差分 Hessian 计算标准误。某个拟合若其余验收全部通过、只有 msm 标准误与独立 Richardson Hessian 所得标准误相差超过 1% 这一项未过，则改用独立 Hessian 重建协方差矩阵与置信区间，并对重建后的拟合重新执行全部验收（含 0.25 SE 重启复核）；点估计和似然不变。这类模型在各优化诊断表（*_multistart.csv、*_optimizer_diagnostics.csv 等）的 se_source 列标为 audited Hessian，se_msm_max_rel_difference 列为原 msm 标准误的最大相对差。
+
+导数复核的数值梯度（2026-12-03 起）：数值导数核对比较解析梯度与对似然数值差分所得的梯度，二者之差对应的 Newton 步须不超过 0.005 SE（门槛未改）。原做法用 numDeriv 默认步长（参数值的万分之一），参数接近 0 时步长远小于其标准误，−2 log L 的舍入误差会放大差分误差；现改为在以各参数标准误为单位的尺度上做 Richardson 外推（首步 0.1 SE，依次减半四次），只改变数值梯度的算法，其余验收项目与门槛不变。按旧做法已通过的模型不再复核（诊断表 gradient_audit 列为空）；按旧做法仅因此项未通过的已存模型，用新做法重新执行全部验收（含标准误一致性与 0.25 SE 重启复核），其 gradient_audit_previous_difference_SE 列为旧做法下的差值；此后新拟合的模型 gradient_audit 列为 se_scaled_richardson_v1_20261203。现场核对：04B 主模型旧做法差值 0.0086 SE，新做法 4.7e-7 SE；按 SE 定步长的中心差分随步长平方收敛，解析梯度无误。
+
+导数复核备用方案（2026-12-04 起）。当已有拟合的数值导数复核出现非有限值、独立 Hessian 明显不对称，或只有梯度复核超差时，在同一估计值上用有限幅的对称差分复核。异常的差分点可再减半，沿用原来的 Richardson 外推和验收阈值。诊断表保留触发原因及梯度审计版本。此前已通过的拟合直接复用。
+
+```{r content1-split-choice, results='asis'}
+split_table_path <- file.path(config$model$split_folder, "split_decision.csv")
+if (file.exists(split_table_path)) {
+  split_table <- data.table::fread(split_table_path)
+  save_csv_utf8(split_table, file.path(config$paths$results_dir, "tables", "content1_split_comparison.csv"))
+  print(html_table(split_table, if (isTRUE(config$model$choice_filled)) "时间模型由人工填写；以下为此前的比较记录" else "六个时间模型的比较（em5 初值，估计 q13）", height = "320px"))
+}
+q13_table_path <- file.path(config$model$split_folder, "q13_check.csv")
+if (file.exists(q13_table_path) && !isTRUE(config$model$choice_filled)) {
+  q13_table <- data.table::fread(q13_table_path)
+  save_csv_utf8(q13_table, file.path(config$paths$results_dir, "tables", "content1_q13_check.csv"))
+  print(html_table(q13_table, "所选时间模型下的 q13 比较（任何断点都做，含 8 年）", height = "260px"))
+}
+cat(sprintf("<p><strong>本次时间模型：%s%s；q13：%s；来源：%s。</strong></p>", selected_label <- config$model$selected_structure,
+  if (identical(config$model$selected_structure, "Piecewise-constant")) paste0("，断点 ", config$model$pci_cutpoints_years, " 年") else "",
+  if (isTRUE(config$kailuan$INCLUDE_Q13)) "估计" else "固定为 0", if (isTRUE(config$model$choice_filled)) "人工填写" else "自动比较"))
+```
+
+```{r content1-model-fitting, results='asis'}
+model_path <- file.path(config$paths$cache_dir, "models", "content1_msm_fit.rds")
+comparison_path <- file.path(
+  config$paths$results_dir, "tables", "content1_time_structure_comparison.csv"
+)
+structure_path <- file.path(
+  config$paths$cache_dir, "models", "content1_selected_time_structure.rds"
+)
+fingerprint <- analysis_fingerprint(
+  files = input,
+  configuration = list(
+    model_code_version = "content1_q13_paired_disk_multistart_v4",
+    likelihood_version = content1_markov_likelihood_version(),
+    endpoint = ckd_specification, glycemia = glycemia_specification, qmatrix = qmatrix,
+    scientific_cache_version = config$model$scientific_cache_version,
+    fit_options = field_fit_options(config), panel = object_md5(panel), definitions = config$definitions,
+    selected_structure = config$model$selected_structure
+  ),
+  packages = c("msm", "data.table")
+)
+cached_fit <- read_model_cache(model_path)
+cached_structure <- if (file.exists(structure_path)) readRDS(structure_path) else NULL
+cache_matches_endpoint <- msm_fit_passes_gate(cached_fit) && !is.null(cached_structure) &&
+  identical(attr(cached_fit, "ckd_endpoint_key"), ckd_specification$key) &&
+  identical(attr(cached_structure, "ckd_endpoint_key"), ckd_specification$key) &&
+  cache_has_fingerprint(cached_fit, fingerprint) &&
+  cache_has_fingerprint(cached_structure, fingerprint) &&
+  content1_fit_uses_current_likelihood(cached_fit)
+# BEGIN MODEL RECIPE
+if (cache_matches_endpoint && !isTRUE(config$model$refit_content1_models)) {
+  final_fit <- cached_fit
+  time_structure_record <- cached_structure
+  selected_time_structure <- time_structure_record$selected_structure[1]
+  comparison <- if (file.exists(comparison_path)) data.table::fread(comparison_path) else NULL
+} else {
+  cuts <- list(NULL)
+  labels <- "Time-homogeneous Markov"
+  fit_split <- isTRUE(config$model$pci_confirmed) &&
+    max(panel$time_years) > max(config$model$pci_cutpoints_years)
+  if (fit_split) {
+    cuts[[2L]] <- config$model$pci_cutpoints_years
+    labels[2L] <- "Piecewise-constant Markov"
+  }
+  attempts <- run_content1_candidates(panel, qmatrix, cuts, labels, config,
+    extra_jobs = content1_q13_jobs(config, if (fit_split && identical(config$model$selected_structure, "Piecewise-constant")) config$model$pci_cutpoints_years, panel))
+  base_attempt <- attempts[[1L]]
+  if (inherits(base_attempt, "error")) {
+    why <- conditionMessage(base_attempt)
+    if (!fit_split || !inherits(base_attempt, "no_accepted_fit")) stop(base_attempt)
+    piece <- attempts[[2L]]
+    if (inherits(piece, "error")) stop(piece)
+    final_fit <- piece$fit
+    selected_time_structure <- "Piecewise-constant"
+    comparison <- data.table::data.table(model = selected_time_structure,
+      log_likelihood = as.numeric(logLik(final_fit)), LRT_chisq = NA_real_, LRT_df = NA_integer_,
+      LRT_p = NA_real_, reason = paste("Piecewise selected without LRT.", why))
+    save_rds_atomic(stamp_analysis_fingerprint(final_fit, fingerprint),
+      file.path(config$paths$cache_dir, "models", "content1_piecewise_fit.rds"))
+  } else {
+  base_fit <- base_attempt$fit
+  save_csv_utf8(base_attempt$diagnostics, file.path(
+    config$paths$results_dir, "tables", "content1_time_homogeneous_multistart.csv"
+  ))
+  save_rds_atomic(stamp_analysis_fingerprint(base_fit, fingerprint), file.path(
+    config$paths$cache_dir, "models", "content1_time_homogeneous_fit.rds"
+  ))
+  final_fit <- base_fit
+  comparison <- NULL
+  selected_time_structure <- "Time-homogeneous"
+  if (fit_split) {
+    pci_comparison <- tryCatch({
+    pci_attempt <- attempts[[2L]]
+    if (inherits(pci_attempt, "error")) stop(pci_attempt)
+    pci_fit <- pci_attempt$fit
+    save_csv_utf8(pci_attempt$diagnostics, file.path(
+      config$paths$results_dir, "tables", "content1_piecewise_multistart.csv"
+    ))
+    save_rds_atomic(stamp_analysis_fingerprint(pci_fit, fingerprint), file.path(
+      config$paths$cache_dir, "models", "content1_piecewise_fit.rds"
+    ))
+    pci_null_fit <- fit_piecewise_compatible_null(
+      panel, base_fit, config$model$pci_cutpoints_years
+    )
+    save_rds_atomic(stamp_analysis_fingerprint(pci_null_fit, fingerprint), file.path(
+      config$paths$cache_dir, "models", "content1_piecewise_null_fit.rds"
+    ))
+    comparison <- model_comparison(base_fit, pci_null_fit, pci_fit)
+    if (identical(config$model$selected_structure, "Piecewise-constant")) {
+      final_fit <- pci_fit
+      selected_time_structure <- "Piecewise-constant"
+    }
+    TRUE
+    }, error=function(e) conditionMessage(e))
+    if (!isTRUE(pci_comparison)) {
+      if (identical(config$model$selected_structure, "Piecewise-constant"))
+        stop("Piecewise model is not acceptable; stopped instead of using the homogeneous model. ", pci_comparison)
+      comparison <- data.table::data.table(model = "Piecewise comparison unavailable", LRT_p = NA_real_, reason = pci_comparison)
+    }
+  } else {
+    comparison <- data.table::data.table(model="Homogeneous only", LRT_p=NA_real_, reason="No observations beyond split or split disabled")
+  }
+  }
+  if (!is.null(comparison)) {
+    save_csv_utf8(comparison, comparison_path)
+  }
+  time_structure_record <- data.table::data.table(
+    ckd_endpoint_key = ckd_specification$key,
+    ckd_endpoint_definition = ckd_specification$label,
+    glycemia_state_definition_key = glycemia_specification$key,
+    glycemia_state_definition = glycemia_specification$label,
+    selected_structure = selected_time_structure,
+    prespecified_cutpoints_years = if (selected_time_structure == "Piecewise-constant") {
+      paste(config$model$pci_cutpoints_years, collapse = ",")
+    } else "",
+    selection_rule = paste(
+      "Nested likelihood-ratio test at the cut point chosen by the candidate comparison, after splitting crossing intervals",
+      "with an all-state {S1,S2,S3,S4} cut-point observation;",
+      "time-period effects fixed at zero under H0; alpha=0.05"
+    ),
+    likelihood_version = content1_markov_likelihood_version()
+  )
+  if (inherits(base_attempt, "error")) time_structure_record[, selection_rule := comparison$reason]
+  save_csv_utf8(time_structure_record, file.path(
+    config$paths$results_dir, "tables", "content1_selected_time_structure.csv"
+  ))
+  attr(time_structure_record, "ckd_endpoint_key") <- ckd_specification$key
+  attr(final_fit, "ckd_endpoint_key") <- ckd_specification$key
+  attr(time_structure_record, "glycemia_state_definition_key") <-
+    glycemia_specification$key
+  attr(final_fit, "glycemia_state_definition_key") <- glycemia_specification$key
+  if (!content1_fit_uses_current_likelihood(final_fit)) {
+    stop("Selected content-1 fit does not use the current interval-censoring likelihood.")
+  }
+  final_fit <- stamp_analysis_fingerprint(final_fit, fingerprint)
+  time_structure_record <- stamp_analysis_fingerprint(time_structure_record, fingerprint)
+  save_rds_atomic(time_structure_record, structure_path)
+  save_rds_atomic(final_fit, model_path)
+}
+
+# END MODEL RECIPE
+
+if (!is.null(comparison)) {
+  print(html_table(comparison, "时间结构模型比较（同一 pci 似然内的嵌套检验）", height = "280px"))
+}
+print(html_table(time_structure_record, "研究内容一最终时间结构", height = "240px"))
+diagnostic_paths <- file.path(
+  config$paths$results_dir, "tables",
+  c("content1_time_homogeneous_multistart.csv", "content1_piecewise_multistart.csv")
+)
+available_diagnostics <- diagnostic_paths[file.exists(diagnostic_paths)]
+if (length(available_diagnostics)) {
+  fit_diagnostics_display <- data.table::rbindlist(lapply(
+    available_diagnostics, data.table::fread
+  ), fill = TRUE)
+  print(html_table(
+    fit_diagnostics_display, "nlm（em5 初值）数值诊断", height = "420px"
+  ))
+}
+writeLines("ready", file.path(RUN_SCRATCH_PATH, "primary.ready"))
+probability_tables <- content1_probability_tables(config, final_fit)
+```
+
+# 阶段 7：q13 在最终时间结构下的可估计性审计
+
+本次 q13：`r if (isTRUE(CONFIG_AT_START$kailuan$INCLUDE_Q13)) "估计" else "固定为 0"`（`r if (isTRUE(CONFIG_AT_START$model$choice_filled)) "人工填写，本轮未审计" else "由阶段 6 的 q13 审计决定"`）。死亡与失访定义改变后数据不同，旧数据上的 q13 结论不再沿用，任何时间模型（含 8 年分段）都在本轮数据上比较 q13=0 与估计 q13。两个模型都过验收、AIC 改善至少 2、各时期 q13 均高于 1e-6 才估计 q13，否则固定为 0。因 q13=0 位于参数空间边界，且分段模型中零强度会使其时期效应不可识别，不报告常规χ² LRT p 值；分时期 q13 及五年概率变化一并列出。
+
+```{r content1-q13-selected-structure-audit, results='asis'}
+q13_audit_applicable <- !isTRUE(glycemia_specification$include_q13) && !isTRUE(config$model$choice_filled)
+q13_audit_model_path <- file.path(
+  config$paths$cache_dir, "models",
+  "content1_q13_free_selected_structure_fit.rds"
+)
+q13_audit_table_path <- file.path(
+  config$paths$results_dir, "tables",
+  "content1_q13_selected_structure_audit.csv"
+)
+q13_period_table_path <- file.path(
+  config$paths$results_dir, "tables",
+  "content1_q13_selected_structure_by_period.csv"
+)
+
+if (q13_audit_applicable) {
+  qmatrix_q13_free <- make_qmatrix(
+    include_q13 = TRUE,
+    include_death = config$definitions$supports_death
+  )
+  q13_audit_cutpoints <- if (identical(
+    selected_time_structure, "Piecewise-constant"
+  )) config$model$pci_cutpoints_years else NULL
+  q13_audit_fingerprint <- analysis_fingerprint(
+    files = input,
+    configuration = list(
+      scientific_cache_version = config$model$scientific_cache_version,
+      audit_code_version = "content1_selected_structure_q13_audit_v2",
+      likelihood_version = content1_markov_likelihood_version(),
+      endpoint = ckd_specification,
+      glycemia = glycemia_specification,
+      selected_time_structure = selected_time_structure,
+      qmatrix = qmatrix_q13_free,
+      pci_cutpoints = q13_audit_cutpoints,
+      initialization_methods = config$model$initialization_methods,
+      optimizer_checks = config$model$optimizer_checks,
+      fit_gate = "curvature_refine_cross_H_v1"
+    ),
+    packages = c("msm", "data.table")
+  )
+  cached_q13_audit_fit <- read_model_cache(q13_audit_model_path)
+  q13_audit_error <- ""
+  q13_audit_fit <- if (skip_content1_sensitivities) {
+    q13_audit_error <- "NOT RUN: structural sensitivity disabled in this run"
+    NULL
+  } else if (
+    cache_has_fingerprint(cached_q13_audit_fit, q13_audit_fingerprint) &&
+    content1_fit_uses_current_likelihood(cached_q13_audit_fit) &&
+    msm_fit_passes_gate(cached_q13_audit_fit) && !isTRUE(config$model$refit_content1_models)
+  ) {
+    cached_q13_audit_fit
+  } else {
+    q13_audit_attempt <- tryCatch(
+      fit_content1_multistart(
+        panel, qmatrix_q13_free, q13_audit_cutpoints, config,
+        paste(selected_time_structure, "q13 estimated audit"),
+        diagnostics_slug = "content1_q13_selected_structure_multistart.csv"
+      ),
+      error = function(error) error
+    )
+    if (inherits(q13_audit_attempt, "error")) {
+      q13_audit_error <- conditionMessage(q13_audit_attempt)
+      NULL
+    } else {
+      audited <- stamp_analysis_fingerprint(
+        q13_audit_attempt$fit, q13_audit_fingerprint
+      )
+      save_rds_atomic(audited, q13_audit_model_path)
+      audited
+    }
+  }
+
+  fixed_diagnostics <- msm_numerical_diagnostics(
+    final_fit, paste(selected_time_structure, "q13 fixed at zero")
+  )
+  if (is.null(q13_audit_fit)) {
+    q13_audit_summary <- data.table::data.table(
+      model = c("Selected structure; q13 fixed at zero", "Selected structure; q13 estimated"),
+      q13_parameters = c(0L, NA_integer_),
+      log_likelihood = c(as.numeric(logLik(final_fit)), NA_real_),
+      parameters = c(attr(logLik(final_fit), "df"), NA_integer_),
+      AIC = c(AIC(final_fit), NA_real_),
+      delta_log_likelihood_vs_fixed = c(0, NA_real_),
+      delta_AIC_vs_fixed = c(0, NA_real_),
+      positive_definite_Hessian = c(
+        fixed_diagnostics$positive_definite_Hessian[1], NA
+      ),
+      max_abs_gradient = c(fixed_diagnostics$max_abs_gradient[1], NA_real_),
+      Hessian_condition_number = c(
+        fixed_diagnostics$Hessian_condition_number[1], NA_real_
+      ),
+      five_year_probability_max_abs_difference = c(0, NA_real_),
+      audit_conclusion = c(
+        "Primary model chosen by the q13 comparison",
+        if (skip_content1_sensitivities) q13_audit_error else paste(
+          "Free-q13 audit did not yield an eligible fit:", q13_audit_error,
+          "Inspect content1_q13_selected_structure_multistart.csv"
+        )
+      )
+    )
+    q13_by_period <- data.table::data.table(
+      followup_period = NA_character_, q13_estimate = NA_real_,
+      lower_95 = NA_real_, upper_95 = NA_real_,
+      boundary_threshold_per_year = 1e-6,
+      below_boundary_threshold = NA
+    )
+  } else {
+    free_diagnostics <- msm_numerical_diagnostics(
+      q13_audit_fit, paste(selected_time_structure, "q13 estimated")
+    )
+    audit_periods <- if (identical(
+      selected_time_structure, "Piecewise-constant"
+    )) pci_period_levels else "All follow-up"
+    q13_by_period <- data.table::rbindlist(lapply(audit_periods, function(period) {
+      q_result <- if (identical(period, "All follow-up")) {
+        msm::qmatrix.msm(q13_audit_fit)
+      } else {
+        msm::qmatrix.msm(
+          q13_audit_fit, covariates = list(timeperiod = period)
+        )
+      }
+      data.table::data.table(
+        followup_period = if (identical(period, pci_period_levels[1])) {
+          pci_period_labels[1]
+        } else if (identical(period, tail(pci_period_levels, 1))) {
+          tail(pci_period_labels, 1)
+        } else {
+          period
+        },
+        q13_estimate = q_result$estimates[1, 3],
+        lower_95 = q_result$L[1, 3],
+        upper_95 = q_result$U[1, 3],
+        boundary_threshold_per_year = 1e-6,
+        below_boundary_threshold = q_result$estimates[1, 3] < 1e-6
+      )
+    }))
+    p_fixed_5y <- msm::pmatrix.msm(final_fit, t = 5, t1 = 0)
+    p_free_5y <- msm::pmatrix.msm(q13_audit_fit, t = 5, t1 = 0)
+    class(p_fixed_5y) <- "matrix"
+    class(p_free_5y) <- "matrix"
+    probability_difference <- max(abs(p_free_5y - p_fixed_5y), na.rm = TRUE)
+    fixed_ll <- as.numeric(logLik(final_fit))
+    free_ll <- as.numeric(logLik(q13_audit_fit))
+    fixed_aic <- AIC(final_fit)
+    free_aic <- AIC(q13_audit_fit)
+    q13_supported_by_aic <- free_aic <= fixed_aic - 2
+    q13_all_at_boundary <- all(q13_by_period$below_boundary_threshold %in% TRUE)
+    audit_interpretation <- if (q13_all_at_boundary && !q13_supported_by_aic) {
+      "q13 remains at the numerical boundary and AIC does not support adding it"
+    } else if (q13_supported_by_aic) {
+      paste(
+        "Free q13 improves AIC by at least 2; review the period-specific estimates",
+        "before retaining the prespecified restriction"
+      )
+    } else {
+      "AIC does not materially support q13; retain the prespecified restriction"
+    }
+    q13_audit_summary <- data.table::data.table(
+      model = c("Selected structure; q13 fixed at zero", "Selected structure; q13 estimated"),
+      q13_parameters = c(
+        0L,
+        attr(logLik(q13_audit_fit), "df") - attr(logLik(final_fit), "df")
+      ),
+      log_likelihood = c(fixed_ll, free_ll),
+      parameters = c(
+        attr(logLik(final_fit), "df"), attr(logLik(q13_audit_fit), "df")
+      ),
+      AIC = c(fixed_aic, free_aic),
+      delta_log_likelihood_vs_fixed = c(0, free_ll - fixed_ll),
+      delta_AIC_vs_fixed = c(0, free_aic - fixed_aic),
+      positive_definite_Hessian = c(
+        fixed_diagnostics$positive_definite_Hessian[1],
+        free_diagnostics$positive_definite_Hessian[1]
+      ),
+      max_abs_gradient = c(
+        fixed_diagnostics$max_abs_gradient[1], free_diagnostics$max_abs_gradient[1]
+      ),
+      Hessian_condition_number = c(
+        fixed_diagnostics$Hessian_condition_number[1],
+        free_diagnostics$Hessian_condition_number[1]
+      ),
+      five_year_probability_max_abs_difference = c(0, probability_difference),
+      audit_conclusion = c("Primary model chosen by the q13 comparison", audit_interpretation)
+    )
+  }
+} else {
+  # q13 is estimated: the comparison made before this report is shown here. A choice entered by the user has none.
+  q13_check <- if (!isTRUE(config$model$choice_filled) && file.exists(q13_table_path)) data.table::fread(q13_table_path) else NULL
+  q13_change <- function(column) if (is.null(q13_check)) NA_real_ else
+    as.numeric(q13_check[q13 == "estimated"][[column]] - q13_check[q13 == "fixed at zero"][[column]])
+  q13_audit_summary <- data.table::data.table(
+    model = "Selected structure; q13 estimated",
+    q13_parameters = NA_integer_, log_likelihood = as.numeric(logLik(final_fit)),
+    parameters = attr(logLik(final_fit), "df"), AIC = AIC(final_fit),
+    delta_log_likelihood_vs_fixed = q13_change("log_likelihood"), delta_AIC_vs_fixed = q13_change("AIC"),
+    positive_definite_Hessian = msm_numerical_diagnostics(
+      final_fit, selected_time_structure
+    )$positive_definite_Hessian[1],
+    max_abs_gradient = msm_numerical_diagnostics(
+      final_fit, selected_time_structure
+    )$max_abs_gradient[1],
+    Hessian_condition_number = msm_numerical_diagnostics(
+      final_fit, selected_time_structure
+    )$Hessian_condition_number[1],
+    five_year_probability_max_abs_difference = q13_change("five_year_probability_max_change"),
+    audit_conclusion = if (is.null(q13_check)) "q13 estimated as entered by the user; not audited in this run" else
+      "q13 estimated: chosen by the comparison under the selected time model (content1_q13_check.csv)"
+  )
+  q13_by_period <- if (is.null(q13_check)) data.table::data.table(
+    followup_period = NA_character_, q13_estimate = NA_real_,
+    lower_95 = NA_real_, upper_95 = NA_real_,
+    boundary_threshold_per_year = 1e-6,
+    below_boundary_threshold = NA
+  ) else {
+    row <- q13_check[q13 == "estimated"]
+    periods <- if (identical(selected_time_structure, "Piecewise-constant")) model_timeperiod_levels(config$model$pci_cutpoints_years) else "overall"
+    data.table::data.table(followup_period = as.character(periods),
+      q13_estimate = as.numeric(c(row$q13_period1, row$q13_period2)[seq_along(periods)]),
+      lower_95 = as.numeric(c(row$period1_lower, row$period2_lower)[seq_along(periods)]),
+      upper_95 = as.numeric(c(row$period1_upper, row$period2_upper)[seq_along(periods)]),
+      boundary_threshold_per_year = 1e-6)[, below_boundary_threshold := q13_estimate < boundary_threshold_per_year][]
+  }
+}
+
+save_csv_utf8(q13_audit_summary, q13_audit_table_path)
+save_csv_utf8(q13_by_period, q13_period_table_path)
+print(html_table(
+  q13_audit_summary,
+  "q13 在已选时间结构下的自由/固定对照（不使用常规边界 LRT）",
+  height = "360px"
+))
+if (any(is.finite(q13_by_period$q13_estimate))) {
+  print(html_table(
+    q13_by_period, "自由 q13 对照模型的分时期强度与 95% CI",
+    height = "260px"
+  ))
+}
+cat(paste0(
+  "<p><strong>Decision rule:</strong> Because q13=0 is a boundary and its ",
+  "period effect is unidentified under the null, a conventional chi-square LRT ",
+  "p-value is not reported. The audit relies on multistart numerical eligibility, ",
+  "AIC, period-specific q13 estimates and the maximum absolute change in P(5). ",
+  "q13 is estimated only if both models are accepted, AIC improves by at least 2 and q13 is above 1e-6 in every period.</p>\n"
+))
+```
+
+# 阶段 8：粗化肾状态与 Viterbi 潜在状态审计
+
+`91/92/93` 仅表示肾状态未观测时的兼容状态集，不是新的生物学状态，也不存在 `q91/q92/q93`。本阶段先展示直接观测数量，再用最终 03 模型对每次粗化访视进行 Viterbi/前向后向推断。该结果只用于缺失状态审计，不改写原始结局，也不计为新的观察 CKD 事件。
+
+```{r content1-coarsened-state-viterbi-audit, results='asis'}
+coarse_state_map <- data.table::data.table(
+  observed_code = c(91L, 92L, 93L),
+  observed_glycemia = c("S1: Normoglycemia", "S2: IFG", "S3: T2DM"),
+  compatible_latent_states = c("S1 or S4", "S2 or S4", "S3 or S4")
+)
+coarse_panel <- panel[state %in% coarse_state_map$observed_code]
+coarse_counts <- coarse_panel[, .(
+  visits = .N,
+  persons = data.table::uniqueN(patientid)
+), by = .(observed_code = state)]
+coarse_summary <- merge(
+  coarse_state_map, coarse_counts, by = "observed_code", all.x = TRUE
+)
+coarse_summary[is.na(visits), `:=`(visits = 0L, persons = 0L)]
+coarse_summary[, `:=`(
+  visit_percent_of_panel = 100 * visits / nrow(panel),
+  person_percent_of_panel = 100 * persons / data.table::uniqueN(panel$patientid)
+)]
+coarse_overall <- data.table::data.table(
+  observed_code = NA_integer_, observed_glycemia = "Any of 91/92/93",
+  compatible_latent_states = "Glycemia-matched nonrenal state or S4",
+  visits = nrow(coarse_panel),
+  persons = data.table::uniqueN(coarse_panel$patientid),
+  visit_percent_of_panel = 100 * nrow(coarse_panel) / nrow(panel),
+  person_percent_of_panel = 100 * data.table::uniqueN(coarse_panel$patientid) /
+    data.table::uniqueN(panel$patientid)
+)
+coarse_summary_display <- data.table::rbindlist(
+  list(coarse_summary, coarse_overall), fill = TRUE
+)
+save_csv_utf8(coarse_summary_display, file.path(
+  config$paths$results_dir, "tables", "content1_coarsened_renal_state_summary.csv"
+))
+
+viterbi_error <- ""
+viterbi_result <- tryCatch(
+  msm::viterbi.msm(final_fit),
+  error = function(error) {
+    viterbi_error <<- conditionMessage(error)
+    NULL
+  }
+)
+if (is.null(viterbi_result)) {
+  viterbi_summary <- data.table::data.table(
+    status = paste("Viterbi audit unavailable:", viterbi_error)
+  )
+  viterbi_visit_level <- data.table::data.table()
+} else {
+  state_probabilities <- viterbi_result$pstate
+  if (!is.matrix(state_probabilities) || nrow(state_probabilities) != nrow(viterbi_result) ||
+      ncol(state_probabilities) < 4L) {
+    state_probabilities <- matrix(
+      NA_real_, nrow = nrow(viterbi_result), ncol = 4L
+    )
+  }
+  viterbi_all <- data.table::data.table(
+    patientid = as.character(viterbi_result$subject),
+    time_years = as.numeric(viterbi_result$time),
+    observed_code = as.integer(viterbi_result$observed),
+    viterbi_state = as.integer(viterbi_result$fitted),
+    probability_S1 = state_probabilities[, 1],
+    probability_S2 = state_probabilities[, 2],
+    probability_S3 = state_probabilities[, 3],
+    probability_S4 = state_probabilities[, 4]
+  )
+  viterbi_visit_level <- viterbi_all[
+    observed_code %in% coarse_state_map$observed_code
+  ]
+  coarse_lookup <- coarse_panel[, .(
+    patientid = as.character(patientid), time_years,
+    observed_code = as.integer(state), exam_date
+  )]
+  viterbi_visit_level <- merge(
+    viterbi_visit_level, coarse_lookup,
+    by = c("patientid", "time_years", "observed_code"),
+    all.x = TRUE, sort = FALSE
+  )
+  if (nrow(viterbi_visit_level) != nrow(coarse_panel)) {
+    stop("Viterbi coarse-state rows could not be matched one-to-one to the 03 panel.")
+  }
+  allowed_viterbi_states <- data.table::data.table(
+    observed_code = rep(c(91L, 92L, 93L), each = 2L),
+    viterbi_state = c(1L, 4L, 2L, 4L, 3L, 4L)
+  )
+  invalid_classification <- viterbi_visit_level[
+    !allowed_viterbi_states, on = .(observed_code, viterbi_state)
+  ]
+  if (nrow(invalid_classification)) {
+    stop("Viterbi returned a latent state incompatible with a coarse observation code.")
+  }
+  viterbi_visit_level[, `:=`(
+    viterbi_state_label = paste0("S", viterbi_state),
+    viterbi_classified_as_S4 = viterbi_state == 4L
+  )]
+  data.table::setcolorder(viterbi_visit_level, c(
+    "patientid", "exam_date", "time_years", "observed_code",
+    "viterbi_state", "viterbi_state_label", "viterbi_classified_as_S4",
+    "probability_S1", "probability_S2", "probability_S3", "probability_S4"
+  ))
+  viterbi_summary <- viterbi_visit_level[, .(
+    visits = .N,
+    persons = data.table::uniqueN(patientid),
+    viterbi_S4_visits = sum(viterbi_classified_as_S4),
+    viterbi_S4_percent = 100 * mean(viterbi_classified_as_S4),
+    posterior_expected_S4_visits = sum(probability_S4),
+    mean_probability_S4 = mean(probability_S4),
+    median_probability_S4 = stats::median(probability_S4),
+    maximum_probability_S4 = max(probability_S4)
+  ), by = observed_code]
+  viterbi_summary <- merge(
+    coarse_state_map, viterbi_summary, by = "observed_code", all.x = TRUE
+  )
+  viterbi_summary <- data.table::rbindlist(list(
+    viterbi_summary,
+    viterbi_visit_level[, .(
+      observed_code = NA_integer_, observed_glycemia = "Any of 91/92/93",
+      compatible_latent_states = "Glycemia-matched nonrenal state or S4",
+      visits = .N, persons = data.table::uniqueN(patientid),
+      viterbi_S4_visits = sum(viterbi_classified_as_S4),
+      viterbi_S4_percent = 100 * mean(viterbi_classified_as_S4),
+      posterior_expected_S4_visits = sum(probability_S4),
+      mean_probability_S4 = mean(probability_S4),
+      median_probability_S4 = stats::median(probability_S4),
+      maximum_probability_S4 = max(probability_S4)
+    )]
+  ), fill = TRUE)
+  save_csv_utf8(viterbi_visit_level, file.path(
+    config$paths$results_dir, "tables",
+    "content1_coarsened_renal_state_viterbi_visit_level.csv"
+  ))
+}
+save_csv_utf8(viterbi_summary, file.path(
+  config$paths$results_dir, "tables",
+  "content1_coarsened_renal_state_viterbi_summary.csv"
+))
+print(html_table(
+  coarse_summary_display, "粗化肾状态的直接观察数量", height = "320px"
+))
+print(html_table(
+  viterbi_summary, "粗化肾状态的模型推断审计", height = "400px"
+))
+cat(paste0(
+  "<p><strong>Interpretation boundary:</strong> Viterbi state and smoothed S4 ",
+  "probability are conditional model-based inferences. They preserve and audit ",
+  "partial information but are not observed CKD endpoints, do not define q91/q92/q93, ",
+  "and are not added to the observed CKD event count.</p>\n"
+))
+```
+
+# 阶段 9：转移强度与时期效应
+
+```{r content1-transition-intensities, fig.width=10.5, fig.height=6.2, results='asis'}
+q_est <- msm_estimate_matrix_long(msm::qmatrix.msm(final_fit))
+save_csv_utf8(q_est, file.path(config$paths$results_dir, "tables", "content1_qmatrix.csv"))
+transition_pairs <- data.table::data.table(
+  transition = c("q12", "q21", "q13", "q23", "q14", "q24", "q34", "q15", "q25", "q35"),
+  from_state = c("Normoglycemia", "IFG", "Normoglycemia", "IFG",
+                 "Normoglycemia", "IFG", "T2DM", "Normoglycemia", "IFG", "T2DM"),
+  to_state = c("IFG", "Normoglycemia", "T2DM", "T2DM", "CKD", "CKD", "CKD", "Death", "Death", "Death")
+)[transition %chin% allowed_transition_codes]
+transition_pairs[, transition_name := paste(from_state, to_state, sep = " - ")]
+q_by_period <- if (selected_time_structure == "Piecewise-constant") {
+  data.table::rbindlist(lapply(pci_period_levels, function(period) {
+    q_period <- msm::qmatrix.msm(final_fit, covariates = list(timeperiod = period))
+    period_long <- msm_estimate_matrix_long(q_period)
+    period_long[, followup_period := data.table::fifelse(
+      period == pci_period_levels[1], pci_period_labels[1], tail(pci_period_labels, 1)
+    )]
+    period_long
+  }))
+} else {
+  homogeneous <- data.table::copy(q_est)
+  homogeneous[, followup_period := "All follow-up"]
+  homogeneous
+}
+q_by_period <- merge(
+  transition_pairs, q_by_period,
+  by = c("from_state", "to_state"), all.x = TRUE, allow.cartesian = TRUE
+)
+q_by_period[, transition_order := match(transition, transition_pairs$transition)]
+data.table::setorder(q_by_period, transition_order, followup_period)
+q_by_period[, transition_order := NULL]
+save_csv_utf8(q_by_period, file.path(
+  config$paths$results_dir, "tables", "content1_transition_intensities_by_period.csv"
+))
+if (selected_time_structure == "Piecewise-constant") {
+  time_effect <- data.table::as.data.table(
+    msm::hazard.msm(final_fit)[[paste0("timeperiod", tail(pci_period_levels, 1))]], keep.rownames = "transition_name"
+  )
+  time_effect <- merge(
+    time_effect,
+    transition_pairs[, .(transition, transition_name)],
+    by = "transition_name", all.x = TRUE
+  )
+  if (anyNA(time_effect$transition)) {
+    stop("Unable to map one or more period-effect rows to the allowed Q transitions.")
+  }
+  time_effect[, period_difference_significant := L > 1 | U < 1]
+  save_csv_utf8(time_effect, file.path(
+    config$paths$results_dir, "tables", "content1_period_effect_tests.csv"
+  ))
+  q_labels <- q_by_period[, .(
+    display_label = sprintf(
+      "%s%s\n%s: %.4f/yr\n%s: %.4f/yr",
+      transition,
+      ifelse(time_effect$period_difference_significant[
+        match(transition, time_effect$transition)
+      ], " *", ""),
+      pci_period_labels[1], estimate[followup_period == pci_period_labels[1]],
+      tail(pci_period_labels, 1), estimate[followup_period == tail(pci_period_labels, 1)]
+    )
+  ), by = transition]
+} else {
+  q_labels <- q_by_period[, .(
+    display_label = sprintf("%s\n%.4f /yr", transition, estimate[1])
+  ), by = transition]
+}
+transition_result_plot <- plot_transition_structure(
+  qmatrix, edge_labels = stats::setNames(q_labels$display_label, q_labels$transition),
+  title = "Estimated transition intensities along every allowed pathway",
+  subtitle = paste(
+    "Interval-censored continuous-time multistate Markov model;",
+    "* p<0.05 for the last versus first configured follow-up period; 95% CIs in the table"
+  )
+)
+ggplot2::ggsave(
+  file.path(config$paths$results_dir, "figures", "content1_transition_model_results.png"),
+  transition_result_plot, width = 11.2, height = 6.4, dpi = 360, bg = "white"
+)
+q_plot_data <- q_by_period[
+  !is.na(estimate) & estimate > 0,
+  .(transition, estimate, lower_95, upper_95, followup_period)
+]
+q_plot_data[, transition := factor(
+  transition, levels = rev(c("q12", "q21", "q13", "q23", "q14", "q24", "q34", "q15", "q25", "q35"))
+)]
+q_plot <- ggplot2::ggplot(
+  q_plot_data,
+  ggplot2::aes(
+    estimate, transition, xmin = lower_95, xmax = upper_95,
+    color = followup_period, group = followup_period
+  )
+) +
+  ggplot2::geom_errorbarh(
+    height = 0.14, linewidth = 0.7,
+    position = ggplot2::position_dodge(width = 0.45)
+  ) +
+  ggplot2::geom_point(
+    size = 2.6, position = ggplot2::position_dodge(width = 0.45)
+  ) + ggplot2::scale_x_log10(labels = format_effect_number) +
+  ggplot2::scale_color_manual(values = model_period_colors(config$model$pci_cutpoints_years)) +
+  project_labs(
+    title = "Transition intensities with 95% confidence intervals",
+    subtitle = paste(
+      "Estimates are shown separately before and after the cut point at",
+      paste(config$model$pci_cutpoints_years, collapse = ", "),
+      if (isTRUE(config$model$choice_filled)) "years (entered by hand)" else "years (chosen by comparing candidate cut points)"
+    ),
+    x = "Transition intensity per year (log scale)", y = NULL, color = "Follow-up period"
+  ) + theme_project() +
+  ggplot2::theme(
+    plot.title = ggplot2::element_text(size = 13),
+    plot.margin = ggplot2::margin(10, 12, 8, 10)
+  )
+ggplot2::ggsave(
+  file.path(config$paths$results_dir, "figures", "content1_transition_intensities.png"),
+  q_plot, width = 7.8, height = 4.8, dpi = 320, bg = "white"
+)
+transition_publication_figure <- patchwork::wrap_plots(
+  transition_result_plot, q_plot, ncol = 1, heights = c(1.25, 1),
+  guides = "collect"
+) + patchwork::plot_annotation(tag_levels = "A")
+ggplot2::ggsave(
+  file.path(config$paths$results_dir, "figures", "content1_figure_transition_model.png"),
+  transition_publication_figure, width = 11.2, height = 11.0, dpi = 360, bg = "white"
+)
+
+print(html_table(q_est, "估计的转移强度矩阵", height = "520px"))
+print(html_table(
+  q_by_period, "各允许路径的分时段转移强度及 95% 置信区间", height = "520px"
+))
+if (exists("time_effect", inherits = FALSE)) {
+  print(html_table(time_effect, "所选分段的时期效应检验", height = "360px"))
+}
+print(transition_result_plot)
+print(q_plot)
+```
+
+# 阶段 10：预设敏感性分析
+
+开滦纳入全部体检年份。替代 CKD 结局采用连续两次可判定体检均有复合肾异常、间隔至少 90 天的定义。
+
+```{r content1-prespecified-sensitivity-suite, cache=FALSE, fig.width=14.5, fig.height=10.5, results='asis'}
+# The primary 6.1 mmol/L report evaluates one change per sensitivity model.
+reference_ckd_key <- config$ckd_endpoint$reference_primary_key
+main_glycemia_keys <- config$glycemia_state$main_keys
+reference_glycemia_key <- glycemia_specification$key
+is_primary_run <- identical(ckd_specification$key, reference_ckd_key) &&
+  glycemia_specification$key %chin% main_glycemia_keys
+
+all_transition_pairs <- data.table::data.table(
+  transition = c("q12", "q21", "q13", "q23", "q14", "q24", "q34", "q15", "q25", "q35"),
+  from_state = c(
+    "Normoglycemia", "IFG", "Normoglycemia", "IFG",
+    "Normoglycemia", "IFG", "T2DM", "Normoglycemia", "IFG", "T2DM"
+  ),
+  to_state = c("IFG", "Normoglycemia", "T2DM", "T2DM", "CKD", "CKD", "CKD", "Death", "Death", "Death")
+)
+all_transition_pairs[, transition_name := paste(from_state, to_state, sep = " - ")]
+
+extract_content1_sensitivity_intensities <- function(
+  fit, structure, scenario_id, scenario_label, ckd_key, glycemia_key, qmatrix_used
+) {
+  allowed_codes <- paste0(
+    "q", gsub("-", "", allowed_transition_names(qmatrix_used), fixed = TRUE)
+  )
+  pairs <- all_transition_pairs[transition %chin% allowed_codes]
+  estimates <- if (identical(structure, "Piecewise-constant")) {
+    data.table::rbindlist(lapply(pci_period_levels, function(period) {
+      values <- msm_estimate_matrix_long(msm::qmatrix.msm(
+        fit, covariates = list(timeperiod = period)
+      ))
+      values[, followup_period := data.table::fifelse(
+        period == pci_period_levels[1], pci_period_labels[1], tail(pci_period_labels, 1)
+      )]
+      values
+    }))
+  } else {
+    values <- msm_estimate_matrix_long(msm::qmatrix.msm(fit))
+    values[, followup_period := "All follow-up"]
+    values
+  }
+  estimates <- merge(
+    pairs, estimates, by = c("from_state", "to_state"),
+    all.x = TRUE, allow.cartesian = TRUE
+  )
+  estimates[, `:=`(
+    analysis_id = scenario_id,
+    analysis = scenario_label,
+    ckd_endpoint_key = ckd_key,
+    glycemia_definition_key = glycemia_key
+  )]
+  data.table::setcolorder(estimates, c(
+    "analysis_id", "analysis", "ckd_endpoint_key", "glycemia_definition_key",
+    "transition", "transition_name", "from_state", "to_state",
+    "followup_period", "estimate", "lower_95", "upper_95"
+  ))
+  estimates
+}
+
+extract_content1_sensitivity_probabilities <- function(
+  fit, scenario_id, scenario_label, ckd_key, glycemia_key
+) {
+  data.table::rbindlist(lapply(config$model$primary_times_years, function(horizon) {
+    probability <- as.matrix(msm::pmatrix.msm(fit, t = horizon, t1 = 0))
+    indices <- which(matrix(TRUE, nrow = nrow(probability), ncol = ncol(probability)), arr.ind = TRUE)
+    data.table::data.table(analysis_id = scenario_id, analysis = scenario_label,
+      ckd_endpoint_key = ckd_key, glycemia_definition_key = glycemia_key,
+      horizon_years = horizon,
+      from_state = rownames(probability)[indices[, 1]],
+      to_state = colnames(probability)[indices[, 2]],
+      probability = as.numeric(probability[indices]),
+      extrapolated_beyond_observed_followup = horizon > max(fit$data$mf[["(time)"]], na.rm = TRUE))
+  }))
+}
+
+make_content1_sensitivity_status <- function(
+  scenario_id, scenario_label, family, ckd_key, glycemia_key,
+  q13_included, scenario_panel = NULL, execution_status,
+  converged = NA, failure_reason = ""
+) {
+  data.table::data.table(
+    analysis_id = scenario_id,
+    analysis = scenario_label,
+    sensitivity_family = family,
+    ckd_endpoint_key = ckd_key,
+    glycemia_definition_key = glycemia_key,
+    q13_included = q13_included,
+    persons = if (is.null(scenario_panel)) NA_integer_ else
+      data.table::uniqueN(scenario_panel$patientid),
+    rows = if (is.null(scenario_panel)) NA_integer_ else nrow(scenario_panel),
+    persons_reaching_ckd = if (is.null(scenario_panel)) NA_integer_ else
+      scenario_panel[state == 4L, data.table::uniqueN(patientid)],
+    execution_status = execution_status,
+    full_prespecified_model_converged = converged,
+    failure_reason = failure_reason
+  )
+}
+
+primary_label <- if (glycemia_specification$key %chin% main_glycemia_keys) {
+  paste0("Primary analysis: ", glycemia_specification$label)
+} else {
+  paste0("Sensitivity analysis: ", glycemia_specification$label)
+}
+primary_intensities_for_suite <- data.table::copy(q_by_period)
+primary_intensities_for_suite[, `:=`(
+  analysis_id = "primary",
+  analysis = primary_label,
+  ckd_endpoint_key = ckd_specification$key,
+  glycemia_definition_key = glycemia_specification$key
+)]
+data.table::setcolorder(primary_intensities_for_suite, c(
+  "analysis_id", "analysis", "ckd_endpoint_key", "glycemia_definition_key",
+  setdiff(names(primary_intensities_for_suite), c(
+    "analysis_id", "analysis", "ckd_endpoint_key", "glycemia_definition_key"
+  ))
+))
+primary_probabilities_for_suite <- extract_content1_sensitivity_probabilities(
+  final_fit, "primary", primary_label, ckd_specification$key,
+  glycemia_specification$key
+)
+sensitivity_status_list <- list(make_content1_sensitivity_status(
+  "primary", primary_label, "Reference", ckd_specification$key,
+  glycemia_specification$key, glycemia_specification$include_q13,
+  panel, "completed", TRUE, ""
+))
+sensitivity_intensity_list <- list(primary_intensities_for_suite)
+sensitivity_probability_list <- list(primary_probabilities_for_suite)
+
+# The alternative time structure is a formal sensitivity even when the LRT
+# selects homogeneity. Reuse the model already fitted at stage 6, including on restart.
+alternative_structure <- if (selected_time_structure == "Time-homogeneous") {
+  "Piecewise-constant"
+} else "Time-homogeneous"
+alternative_path <- file.path(config$paths$cache_dir, "models",
+  if (alternative_structure == "Piecewise-constant") "content1_piecewise_fit.rds" else
+    "content1_time_homogeneous_fit.rds")
+alternative_fit <- read_model_cache(alternative_path)
+alternative_ready <- !is.null(alternative_fit) &&
+  cache_has_fingerprint(alternative_fit, fingerprint) &&
+  content1_fit_uses_current_likelihood(alternative_fit,
+    piecewise = alternative_structure == "Piecewise-constant") &&
+  msm_fit_passes_gate(alternative_fit)
+alternative_outside_followup <- alternative_structure == "Piecewise-constant" &&
+  max(panel$time_years) <= max(config$model$pci_cutpoints_years)
+alternative_label <- paste("Alternative time structure:", alternative_structure)
+sensitivity_status_list[[length(sensitivity_status_list) + 1L]] <-
+  make_content1_sensitivity_status("alternative_time_structure", alternative_label,
+    "Time structure", ckd_specification$key, glycemia_specification$key,
+    glycemia_specification$include_q13, panel,
+    if (alternative_ready) "completed" else if (alternative_outside_followup) "not_estimable" else "failed",
+    if (alternative_outside_followup) NA else alternative_ready,
+    if (alternative_ready) "" else if (alternative_outside_followup) "No follow-up beyond the selected time cutpoint." else
+      "Alternative fitted model is unavailable or fails cache/numerical validation")
+if (alternative_ready) {
+  sensitivity_intensity_list[[length(sensitivity_intensity_list) + 1L]] <-
+    extract_content1_sensitivity_intensities(alternative_fit, alternative_structure,
+      "alternative_time_structure", alternative_label, ckd_specification$key,
+      glycemia_specification$key, qmatrix)
+  sensitivity_probability_list[[length(sensitivity_probability_list) + 1L]] <-
+    extract_content1_sensitivity_probabilities(alternative_fit, "alternative_time_structure",
+      alternative_label, ckd_specification$key, glycemia_specification$key)
+}
+
+endpoint_scenarios <- data.table::data.table(
+  analysis_id = paste0("ckd_", config$ckd_endpoint$sensitivity_keys),
+  sensitivity_family = "CKD definition",
+  ckd_endpoint_key = config$ckd_endpoint$sensitivity_keys,
+  glycemia_definition_key = reference_glycemia_key
+)
+endpoint_scenarios[, analysis := vapply(
+  ckd_endpoint_key,
+  function(key) config$ckd_endpoint$options[[key]]$label,
+  character(1)
+)]
+sensitivity_scenarios <- data.table::copy(endpoint_scenarios)
+if ("ada_single_fpg" %in% config$glycemia_state$sensitivity_keys) {
+  sensitivity_scenarios <- data.table::rbindlist(list(sensitivity_scenarios, data.table::data.table(
+    analysis_id = "ifg56", sensitivity_family = "IFG threshold", ckd_endpoint_key = reference_ckd_key,
+    glycemia_definition_key = "ada_single_fpg", analysis = "Single-visit IFG threshold 5.6 mmol/L")))
+}
+
+invalid_endpoint_keys <- setdiff(
+  config$ckd_endpoint$sensitivity_keys, names(config$ckd_endpoint$options)
+)
+invalid_glycemia_keys <- setdiff(
+  config$glycemia_state$sensitivity_keys, names(config$glycemia_state$options)
+)
+if (length(invalid_endpoint_keys) || length(invalid_glycemia_keys)) {
+  stop(
+    "Content-1 sensitivity registry contains unknown keys: ",
+    paste(c(invalid_endpoint_keys, invalid_glycemia_keys), collapse = ", ")
+  )
+}
+
+sensitivity_cutpoints <- if (identical(
+  selected_time_structure, "Piecewise-constant"
+)) config$model$pci_cutpoints_years else NULL
+if (is_primary_run && !skip_content1_sensitivities) {
+  content1_prefit <- content1_sensitivity_jobs(config, sensitivity_cutpoints)
+  if (length(content1_prefit)) invisible(field_parallel(content1_prefit, content1_prefit_progress, analysis_worker_count(
+    config$model$sensitivity_parallel_cores, length(content1_prefit),
+    reserve_cores = config$model$parallel_reserve_cores, auto_max_cores = config$model$parallel_auto_max_cores)))
+}
+
+for (scenario_index in seq_len(nrow(sensitivity_scenarios))) {
+  scenario <- sensitivity_scenarios[scenario_index]
+  scenario_config <- config
+  scenario_config$ckd_endpoint$primary_key <- scenario$ckd_endpoint_key
+  scenario_config$glycemia_state$primary_key <- scenario$glycemia_definition_key
+  scenario_glycemia <- selected_glycemia_state_definition(scenario_config)
+
+  if (!is_primary_run || skip_content1_sensitivities) {
+    reason <- if (!is_primary_run) {
+      paste(
+        "NOT RUN under a non-reference renal endpoint; the complete suite",
+        "belongs to the primary 6.1 mmol/L report"
+      )
+    } else {
+      "NOT RUN: sensitivity execution was disabled"
+    }
+    sensitivity_status_list[[length(sensitivity_status_list) + 1L]] <-
+      make_content1_sensitivity_status(
+        scenario$analysis_id, scenario$analysis, scenario$sensitivity_family,
+        scenario$ckd_endpoint_key, scenario$glycemia_definition_key,
+        scenario_glycemia$include_q13, execution_status = "not_run_this_render",
+        converged = NA, failure_reason = reason
+      )
+    next
+  }
+
+  scenario_panel <- readRDS(cohort_path(scenario_config,"content1"))
+  stopifnot(identical(attr(scenario_panel,"glycemia_state_definition_key"), scenario$glycemia_definition_key),
+            identical(attr(scenario_panel,"ckd_endpoint_key"), scenario$ckd_endpoint_key))
+  scenario_qmatrix <- make_qmatrix(
+    scenario_glycemia$include_q13,
+    include_death = scenario_config$definitions$supports_death
+  )
+  scenario_slug <- gsub("[^A-Za-z0-9_-]", "_", scenario$analysis_id)
+  scenario_model_path <- file.path(
+    config$paths$cache_dir, "models",
+    paste0("content1_sensitivity_", scenario_slug, "_msm_fit.rds")
+  )
+  scenario_fingerprint <- analysis_fingerprint(
+    files = input,
+    configuration = list(
+      scientific_cache_version = config$model$scientific_cache_version,
+      sensitivity_code_version = "content1_definition_suite_v2",
+      likelihood_version = content1_markov_likelihood_version(),
+      analysis_id = scenario$analysis_id,
+      ckd_endpoint = selected_ckd_endpoint(scenario_config),
+      glycemia = scenario_glycemia,
+      panel_hash = object_md5(scenario_panel),
+      qmatrix = scenario_qmatrix,
+      selected_time_structure = selected_time_structure,
+      pci_cutpoints = sensitivity_cutpoints
+    ),
+    packages = c("msm", "data.table")
+  )
+  scenario_fit_result <- tryCatch({
+    cached <- read_model_cache(scenario_model_path)
+    cached_ok <- cache_has_fingerprint(cached, scenario_fingerprint) &&
+      content1_fit_uses_current_likelihood(cached) &&
+      !isTRUE(config$model$refit_content1_models) &&
+      msm_fit_passes_gate(cached)
+    scenario_fit <- if (cached_ok) cached else {
+      fitted <- fit_content1_multistart(
+        scenario_panel, scenario_qmatrix, sensitivity_cutpoints, config,
+        paste("Content-1 sensitivity", scenario$analysis_id),
+        diagnostics_slug = paste0(
+          "content1_sensitivity_", scenario_slug, "_multistart.csv"
+        )
+      )$fit
+      fitted <- stamp_analysis_fingerprint(fitted, scenario_fingerprint)
+      attr(fitted, "ckd_endpoint_key") <- scenario$ckd_endpoint_key
+      attr(fitted, "glycemia_state_definition_key") <-
+        scenario$glycemia_definition_key
+      save_rds_atomic(compact_msm_for_storage(fitted), scenario_model_path)
+      fitted
+    }
+    list(fit = scenario_fit, error = "")
+  }, error = function(error) list(fit = NULL, error = conditionMessage(error)))
+
+  if (is.null(scenario_fit_result$fit)) {
+    sensitivity_status_list[[length(sensitivity_status_list) + 1L]] <-
+      make_content1_sensitivity_status(
+        scenario$analysis_id, scenario$analysis, scenario$sensitivity_family,
+        scenario$ckd_endpoint_key, scenario$glycemia_definition_key,
+        scenario_glycemia$include_q13, scenario_panel, "failed", FALSE,
+        scenario_fit_result$error
+      )
+    next
+  }
+
+  sensitivity_status_list[[length(sensitivity_status_list) + 1L]] <-
+    make_content1_sensitivity_status(
+      scenario$analysis_id, scenario$analysis, scenario$sensitivity_family,
+      scenario$ckd_endpoint_key, scenario$glycemia_definition_key,
+      scenario_glycemia$include_q13, scenario_panel, "completed", TRUE, ""
+    )
+  sensitivity_intensity_list[[length(sensitivity_intensity_list) + 1L]] <-
+    extract_content1_sensitivity_intensities(
+      scenario_fit_result$fit, selected_time_structure,
+      scenario$analysis_id, scenario$analysis, scenario$ckd_endpoint_key,
+      scenario$glycemia_definition_key, scenario_qmatrix
+    )
+  sensitivity_probability_list[[length(sensitivity_probability_list) + 1L]] <-
+    extract_content1_sensitivity_probabilities(
+      scenario_fit_result$fit, scenario$analysis_id, scenario$analysis,
+      scenario$ckd_endpoint_key, scenario$glycemia_definition_key
+    )
+}
+
+candidate_inventory <- data.table::data.table(
+  analysis_id = "semi_markov_03s",
+  analysis = "Semi-Markov duration-dependence audit (03S disabled)",
+  sensitivity_family = "Model structure", ckd_endpoint_key = ckd_specification$key,
+  glycemia_definition_key = glycemia_specification$key,
+  q13_included = NA, persons = NA_integer_, rows = NA_integer_,
+  persons_reaching_ckd = NA_integer_, execution_status = "not_run_disabled",
+  full_prespecified_model_converged = NA,
+  failure_reason = "03S is outside the selected Markov analyses"
+)
+
+content1_sensitivity_status <- data.table::rbindlist(
+  c(sensitivity_status_list, list(candidate_inventory)), fill = TRUE
+)
+content1_sensitivity_intensities <- data.table::rbindlist(
+  sensitivity_intensity_list, fill = TRUE, use.names = TRUE
+)
+content1_sensitivity_probabilities <- data.table::rbindlist(
+  sensitivity_probability_list, fill = TRUE, use.names = TRUE
+)
+save_csv_utf8(content1_sensitivity_status, file.path(
+  config$paths$results_dir, "tables", "content1_sensitivity_model_status.csv"
+))
+save_csv_utf8(content1_sensitivity_intensities, file.path(
+  config$paths$results_dir, "tables", "content1_sensitivity_transition_intensities.csv"
+))
+save_csv_utf8(content1_sensitivity_probabilities, file.path(
+  config$paths$results_dir, "tables", "content1_sensitivity_pmatrix_5y_long.csv"
+))
+
+if ("ada_single_fpg" %in% config$glycemia_state$sensitivity_keys) {
+  fig56 <- file.path(config$paths$results_dir, "figures", "ifg56")
+  intensity_names <- c("content1_transition_model_results.png", "content1_transition_intensities.png",
+                       "content1_figure_transition_model.png")
+  if (content1_sensitivity_status[analysis_id == "ifg56" & execution_status == "completed", .N] == 1L) {
+    q56 <- content1_sensitivity_intensities[analysis_id == "ifg56" & is.finite(estimate) & estimate > 0]
+    q56[, transition := factor(transition, levels = levels(q_plot_data$transition))]
+    labels56 <- q56[, .(label = paste(c(as.character(transition[1L]),
+        sprintf("%s: %.4f/yr", followup_period, estimate)), collapse = "\n")), by = transition]
+    paths56 <- plot_transition_structure(qmatrix, edge_labels = setNames(labels56$label, labels56$transition),
+      title = "Estimated pathway intensities", subtitle = "IFG threshold 5.6 mmol/L | Sensitivity analysis")
+    forest56 <- q_plot
+    forest56$data <- q56
+    forest56 <- forest56 + ggplot2::labs(subtitle = "IFG threshold 5.6 mmol/L | Sensitivity analysis")
+    save_landmark_png(paths56, file.path(fig56, intensity_names[1L]), 11.2, 6.4)
+    save_landmark_png(forest56, file.path(fig56, intensity_names[2L]), 7.8, 4.8)
+    save_landmark_png(patchwork::wrap_plots(paths56, forest56, ncol = 1), file.path(fig56, intensity_names[3L]), 11.2, 11)
+  } else {
+    unlink(file.path(fig56, intensity_names))
+  }
+}
+
+primary_reference <- content1_sensitivity_intensities[
+  analysis_id == "primary",
+  .(
+    transition, followup_period,
+    primary_estimate = estimate,
+    primary_lower_95 = lower_95,
+    primary_upper_95 = upper_95
+  )
+]
+content1_sensitivity_comparison <- merge(
+  content1_sensitivity_intensities[analysis_id != "primary"],
+  primary_reference, by = c("transition", "followup_period"), all.x = TRUE
+)
+content1_sensitivity_comparison[, `:=`(
+  sensitivity_to_primary_ratio = data.table::fifelse(
+    is.finite(primary_estimate) & primary_estimate > 0,
+    estimate / primary_estimate, NA_real_
+  ),
+  absolute_intensity_difference = estimate - primary_estimate,
+  comparison_status = data.table::fcase(
+    analysis_id == "alternative_time_structure" & !is.finite(primary_estimate),
+      "Not directly ratio-comparable: different time partitions; see structure-specific intensities/probabilities",
+    !is.finite(primary_estimate) | primary_estimate <= 0,
+      "Not ratio-comparable: transition structurally absent in primary model",
+    !is.finite(estimate), "Sensitivity estimate unavailable",
+    default = "Ratio-comparable"
+  )
+)]
+save_csv_utf8(content1_sensitivity_comparison, file.path(
+  config$paths$results_dir, "tables", "content1_sensitivity_intensity_comparison.csv"
+))
+
+sensitivity_short_labels <- c(ifg56 = "IFG threshold 5.6", ckd_confirmed_protocol = "Confirmed CKD")
+scenario_order <- content1_sensitivity_status[
+  analysis_id %chin% names(sensitivity_short_labels), analysis_id
+]
+transition_period_order <- if (identical(
+  selected_time_structure, "Piecewise-constant"
+)) {
+  unlist(lapply(
+    all_transition_pairs$transition,
+    function(code) paste(code, pci_period_labels, sep = " | ")
+  ))
+} else {
+  paste(all_transition_pairs$transition, "All follow-up", sep = " | ")
+}
+heatmap_grid <- data.table::CJ(
+  analysis_id = scenario_order,
+  transition_period = transition_period_order,
+  unique = TRUE
+)
+heatmap_grid[, c("transition", "followup_period") := data.table::tstrsplit(
+  transition_period, " | ", fixed = TRUE
+)]
+heatmap_data <- merge(
+  heatmap_grid,
+  content1_sensitivity_comparison[, .(
+    analysis_id, transition, followup_period, estimate,
+    primary_estimate, sensitivity_to_primary_ratio, comparison_status
+  )],
+  by = c("analysis_id", "transition", "followup_period"), all.x = TRUE
+)
+heatmap_data <- merge(
+  heatmap_data,
+  content1_sensitivity_status[, .(
+    analysis_id, execution_status, full_prespecified_model_converged
+  )],
+  by = "analysis_id", all.x = TRUE
+)
+heatmap_data[, `:=`(
+  analysis_short = factor(
+    unname(sensitivity_short_labels[analysis_id]),
+    levels = unname(sensitivity_short_labels[scenario_order])
+  ),
+  transition_period = factor(
+    transition_period, levels = rev(transition_period_order)
+  ),
+  fill_value = data.table::fifelse(
+    is.finite(sensitivity_to_primary_ratio) & sensitivity_to_primary_ratio > 0,
+    log2(sensitivity_to_primary_ratio), NA_real_
+  ),
+  cell_label = data.table::fcase(
+    execution_status == "failed", "FAILED",
+    execution_status == "not_run_this_render", "NOT RUN",
+    grepl("structurally absent", comparison_status, fixed = TRUE) & is.finite(estimate),
+      sprintf("q13 enabled\n%.4f", estimate),
+    is.finite(sensitivity_to_primary_ratio), sprintf(
+      "x%.2f\n%.4f vs %.4f", sensitivity_to_primary_ratio,
+      estimate, primary_estimate
+    ),
+    default = "NE"
+  )
+)]
+save_csv_utf8(heatmap_data, file.path(
+  config$paths$results_dir, "tables", "content1_sensitivity_heatmap_data.csv"
+))
+
+content1_display <- sensitivity_display_plan(
+  content1_sensitivity_status,
+  content1_sensitivity_intensities[is.finite(estimate) & estimate > 0 &
+    is.finite(lower_95) & lower_95 > 0 & is.finite(upper_95) & upper_95 > 0,
+    unique(analysis_id)], sensitivity_short_labels
+)
+content1_sensitivity_heatmap <- NULL
+content1_sensitivity_forest <- NULL
+unlink(file.path(config$paths$results_dir, "figures", c(
+  "content1_sensitivity_summary_heatmap.png", "content1_sensitivity_summary_forest.png"
+)))
+heatmap_figure_data <- heatmap_data[analysis_id %chin% content1_display$ids]
+heatmap_figure_data[, analysis_short := droplevels(analysis_short)]
+heatmap_figure_data[cell_label %chin% c("NE", "FAILED", "NOT RUN"), cell_label := ""]
+if (content1_display$mode == "heatmap") {
+content1_sensitivity_heatmap <- ggplot2::ggplot(
+  heatmap_figure_data,
+  ggplot2::aes(analysis_short, transition_period, fill = fill_value)
+) +
+  ggplot2::geom_tile(color = "white", linewidth = 0.9) +
+  ggplot2::geom_text(ggplot2::aes(label = cell_label,
+    color = is.finite(fill_value) & abs(fill_value) >= 1.2), size = 2.65, lineheight = 0.95) +
+  ggplot2::scale_color_manual(values = c(`TRUE` = "white", `FALSE` = "#172B3A"), guide = "none") +
+  ggplot2::scale_x_discrete(position = "top", drop = FALSE) +
+  ggplot2::scale_fill_gradient2(
+    low = "#3E6F91", mid = "#F4F6F7", high = "#C45A3C",
+    midpoint = 0, limits = c(-2, 2), oob = scales::squish,
+    na.value = "#D9DEE2", name = "log2 ratio"
+  ) +
+  project_labs(
+    title = "Content-1 prespecified sensitivity analyses",
+    subtitle = paste(
+      "Cells compare each sensitivity with the primary 6.1 mmol/L analysis;",
+      "only analyses with estimable results are displayed"
+    ),
+    x = NULL, y = "Transition | follow-up period", caption = content1_display$caption
+  ) + theme_project() +
+  ggplot2::theme(
+    panel.grid = ggplot2::element_blank(),
+    axis.text.x = ggplot2::element_text(
+      size = 8.8, face = "bold", lineheight = 0.95,
+      margin = ggplot2::margin(b = 8)
+    ),
+    axis.text.y = ggplot2::element_text(size = 8.5),
+    legend.position = "right"
+  )
+ggplot2::ggsave(
+  file.path(
+    config$paths$results_dir, "figures", "content1_sensitivity_summary_heatmap.png"
+  ),
+  content1_sensitivity_heatmap, width = 14.5, height = 10.5,
+  dpi = 360, bg = "white"
+)
+
+}
+forest_data <- content1_sensitivity_intensities[
+  analysis_id %chin% content1_display$ids & is.finite(estimate) & estimate > 0 &
+    is.finite(lower_95) & lower_95 > 0 & is.finite(upper_95) & upper_95 > 0
+]
+if (content1_display$mode == "forest" && nrow(forest_data)) {
+  # Every completed analysis gets a panel name (the alternative time structure has no short label), and
+  # its own follow-up periods ("All follow-up" for a homogeneous model) are rows of the y axis.
+  forest_label <- function(id) {
+    value <- unname(sensitivity_short_labels[id])
+    value[is.na(value)] <- content1_sensitivity_status$analysis[
+      match(id[is.na(value)], content1_sensitivity_status$analysis_id)]
+    value
+  }
+  forest_ids <- intersect(unique(c(scenario_order, content1_sensitivity_status$analysis_id)),
+    unique(forest_data$analysis_id))
+  forest_rows <- unique(forest_data[, .(transition, followup_period)])
+  forest_rows[, `:=`(t_index = match(transition, all_transition_pairs$transition),
+    p_index = match(paste(transition, followup_period, sep = " | "), transition_period_order))]
+  data.table::setorderv(forest_rows, c("t_index", "p_index", "followup_period"), na.last = TRUE)
+  forest_data[, `:=`(
+    analysis_short = factor(forest_label(analysis_id), levels = unique(forest_label(forest_ids))),
+    transition_period = factor(
+      paste(transition, followup_period, sep = " | "),
+      levels = rev(paste(forest_rows$transition, forest_rows$followup_period, sep = " | "))
+    )
+  )]
+  content1_sensitivity_forest <- ggplot2::ggplot(
+    forest_data,
+    ggplot2::aes(
+      estimate, transition_period, xmin = lower_95, xmax = upper_95,
+      color = followup_period
+    )
+  ) +
+    ggplot2::geom_errorbarh(height = 0.12, linewidth = 0.55) +
+    ggplot2::geom_point(size = 1.9) +
+    ggplot2::scale_x_log10(labels = format_effect_number) +
+    ggplot2::facet_wrap(~analysis_short, ncol = 2, scales = "free") +
+    ggplot2::scale_color_manual(values = replace(model_period_colors(config$model$pci_cutpoints_years),
+      "All follow-up", "#5B7F3A")) +
+    project_labs(
+      title = "Transition intensities in every completed content-1 sensitivity model",
+      subtitle = "Points and bars are model estimates and Wald 95% CIs; panels have separate log scales",
+      x = "Transition intensity per year (log scale)", y = NULL,
+      color = "Follow-up period", caption = content1_display$caption
+    ) + theme_project()
+  ggplot2::ggsave(
+    file.path(
+      config$paths$results_dir, "figures", "content1_sensitivity_summary_forest.png"
+    ),
+    content1_sensitivity_forest, width = 14.5, height = 13.5,
+    dpi = 360, bg = "white"
+  )
+}
+
+if (content1_display$mode == "none") cat(paste0("<p>No sensitivity analysis has estimable results. ", content1_display$caption, "</p>"))
+
+print(html_table(
+  content1_sensitivity_status,
+  "内容一全部预设敏感性及候选分析的执行状态", height = "620px"
+))
+if (nrow(content1_sensitivity_comparison)) {
+  print(html_table(
+    content1_sensitivity_comparison,
+    "内容一敏感性转移强度与6.1 主分析的逐路径比较", height = "720px"
+  ))
+}
+print(html_table(
+  content1_sensitivity_probabilities,
+  "内容一当前定义分析与已完成敏感性的 5 年和 10 年转移概率", height = "620px"
+))
+if (!is.null(content1_sensitivity_heatmap)) print(content1_sensitivity_heatmap)
+if (!is.null(content1_sensitivity_forest)) {
+  print(content1_sensitivity_forest)
+}
+```
+
+# 阶段 11：相邻观察热图与 5 年和 10 年转移概率
+
+每次受试者重抽样只用该主模型选定的优化器重拟合一次，以终止码、Hessian 正定与条件数、Newton 修正和 RDM 验收；置信区间采用通过验收的抽样，结果表列出尝试次数和成功次数。
+
+```{r content1-probabilities, cache=FALSE, fig.width=7.5, fig.height=5.6, results='asis'}
+observed_heatmap <- observed_pair_heatmap(observed_transitions, glycemia_specification$single_visit_ifg_low)
+ggplot2::ggsave(
+  file.path(config$paths$results_dir, "figures", "content1_observed_transition_heatmap.png"),
+  observed_heatmap, width = 7.5, height = 5.6, dpi = 320, bg = "white"
+)
+report_times <- config$model$primary_times_years
+stopifnot(length(report_times) > 0L, all(is.finite(report_times)), all(report_times > 0))
+if (any(report_times > max(panel$time_years))) warning(
+  "Some requested prediction horizons exceed the observed follow-up; retain and flag as model extrapolation.")
+# One set of subject-level model refits supplies all probabilities and curves.
+state_occupancy_times <- sort(unique(c(0, report_times,
+  seq(0, max(report_times), length.out = 51))))
+probability_bootstrap_B <- as.integer(config$model$content1_probability_bootstrap_repetitions)
+stopifnot(length(probability_bootstrap_B) == 1L, probability_bootstrap_B >= 2L)
+probability_bootstrap_key <- function(repetitions) object_md5(list(
+  version = config$model$scientific_cache_version, prediction = config$model$prediction_version,
+  bootstrap_engine = "subject_bootstrap_selected_optimizer_v1",
+  fitted_parameters = final_fit$estimates, fitted_panel = object_md5(panel),
+  time_structure = selected_time_structure, times = state_occupancy_times,
+  B = repetitions, seed = config$seed + 1100L))
+probability_bootstrap_fingerprint <- probability_bootstrap_key(probability_bootstrap_B)
+probability_bootstrap_file <- function(repetitions) file.path(config$paths$cache_dir, "models",
+  sprintf("content1_probability_subject_bootstrap%d.rds", repetitions))
+probability_bootstrap_path <- probability_bootstrap_file(probability_bootstrap_B)
+probability_bootstrap <- if (file.exists(probability_bootstrap_path) &&
+    !isTRUE(config$model$refit_content1_models)) readRDS(probability_bootstrap_path) else NULL
+if (is.null(probability_bootstrap) ||
+    !identical(attr(probability_bootstrap, "accept_se"), gate_accept_se()) ||
+    !cache_has_fingerprint(probability_bootstrap, probability_bootstrap_fingerprint) ||
+    field_bootstrap_memory_failures(probability_bootstrap) > 0L) {
+  boot_extend_checkpoint(final_fit,
+    function(b) sub("\\.rds$", "_batches.rds", probability_bootstrap_file(b)),
+    probability_bootstrap_key, probability_bootstrap_B, config$seed + 1100L)
+  probability_bootstrap <- content1_probability_bootstrap(
+    final_fit, state_occupancy_times, probability_bootstrap_B,
+    analysis_worker_count(configured = config$model$sensitivity_parallel_cores,
+      tasks = probability_bootstrap_B, reserve_cores = config$model$parallel_reserve_cores,
+      auto_max_cores = config$model$parallel_auto_max_cores), config$seed + 1100L,
+    checkpoint_path = sub("\\.rds$", "_batches.rds", probability_bootstrap_path),
+    fingerprint = probability_bootstrap_fingerprint)
+  probability_bootstrap <- stamp_analysis_fingerprint(
+    probability_bootstrap, probability_bootstrap_fingerprint)
+  attr(probability_bootstrap, "accept_se") <- gate_accept_se()
+  save_rds_atomic(probability_bootstrap, probability_bootstrap_path)
+}
+probability_intervals <- probability_bootstrap$probabilities
+probability_intervals[, extrapolated_beyond_observed_followup := years > max(panel$time_years)]
+save_csv_utf8(probability_bootstrap$audit, file.path(config$paths$results_dir,
+  "tables", "content1_probability_bootstrap_attempts.csv"))
+save_csv_utf8(probability_intervals[years %in% report_times], file.path(
+  config$paths$results_dir, "tables", "content1_pmatrix_bootstrap_intervals.csv"))
+print(html_table(probability_intervals[years %in% report_times],
+  sprintf("5年和10年转移概率及95%%百分位数置信区间（%d次受试者bootstrap尝试，成功次数见表）", probability_bootstrap_B),
+  height = "460px"))
+
+print(observed_heatmap)
+cat(paste0(
+  "<p><strong>Interpretation:</strong> Kailuan has a maximum observed follow-up of ",
+  sprintf("%.2f", max(panel$time_years)),
+  " years. Requested horizons: ", paste(report_times, collapse = ", "),
+  " years; horizons beyond this range are model extrapolations. Death is a competing absorbing event.</p>\n"
+))
+for (table_name in names(probability_tables)) {
+  print(html_table(
+    probability_tables[[table_name]],
+    paste0(table_name, " transition probability matrix"), height = "320px"
+  ))
+}
+```
+
+## 从指定糖代谢阶段出发的五状态占有概率
+
+给定起始状态 S1/S2/S3，转移概率矩阵的相应一行就是该人群在指定时间的五状态占有概率。下图固定分析起点 `t1=0`，沿用选定模型，展示 0–10 年的完整分布；各时点五种状态点估计之和为 1；`r probability_bootstrap_B` 次受试者重抽样及模型重拟合提供逐时点95%百分位数置信区间（非同时置信带）。它与后面的 Viterbi 派生状态比较图回答不同的问题，也不依赖随访末端剩余人数的构成。
+
+```{r content1-state-occupancy, cache=FALSE, fig.width=11.8, fig.height=5.7, results='asis'}
+content1_state_occupancy <- probability_intervals[from_state %in% 1:3, .(
+  starting_stage = paste0("S", from_state), years,
+  occupied_state = paste0("S", to_state), state_occupancy_probability = probability,
+  bootstrap_lower, bootstrap_upper, bootstrap_requested_attempts,
+  bootstrap_successful_replicates, prediction_origin_years)]
+save_csv_utf8(content1_state_occupancy, file.path(config$paths$results_dir, "tables",
+  "content1_state_occupancy_by_starting_stage.csv"))
+content1_state_occupancy_plot <- ggplot2::ggplot(content1_state_occupancy,
+  ggplot2::aes(years, state_occupancy_probability, color = occupied_state)) +
+  ggplot2::geom_ribbon(ggplot2::aes(ymin = bootstrap_lower, ymax = bootstrap_upper,
+    fill = occupied_state), alpha = 0.13, colour = NA, show.legend = FALSE) +
+  ggplot2::scale_fill_manual(values = c(S1 = "#326A93", S2 = "#996B21", S3 = "#3D7842", S4 = "#A74736", S5 = "#695478")) +
+  ggplot2::geom_line(linewidth = 0.85) +
+  ggplot2::facet_wrap(~ starting_stage, nrow = 1, labeller = ggplot2::labeller(
+    starting_stage = c(S1 = "Start: normoglycemia", S2 = "Start: IFG", S3 = "Start: T2DM"))) +
+  ggplot2::scale_y_continuous(labels = function(x) paste0(round(100*x), "%")) +
+  ggplot2::coord_cartesian(ylim = c(0, 1)) +
+  ggplot2::scale_color_manual(values = c(S1 = "#326A93", S2 = "#996B21", S3 = "#3D7842", S4 = "#A74736", S5 = "#695478"),
+    labels = c(S1 = "S1: Normoglycemia", S2 = "S2: IFG", S3 = "S3: T2DM", S4 = "S4: CKD", S5 = "S5: Death")) +
+  project_labs(title = "Five-state occupancy from each starting glycemic stage",
+    subtitle = "Conditional on state at analysis baseline; probabilities across states sum to 100%",
+    caption = sprintf("Predictions from the selected model. CKD is absorbing. Bands show pointwise 95%% subject-bootstrap intervals (%d of %d attempts succeeded).", sum(probability_bootstrap$audit$success %in% TRUE), probability_bootstrap_B),
+    x = "Years from analysis baseline", y = "State occupancy probability", color = "Occupied state") +
+  theme_project() + ggplot2::guides(color = ggplot2::guide_legend(nrow = 1))
+ggplot2::ggsave(file.path(config$paths$results_dir, "figures",
+  "content1_state_occupancy_by_starting_stage.png"), content1_state_occupancy_plot,
+  width = 11.8, height = 5.7, dpi = 320, bg = "white")
+print(html_table(content1_state_occupancy[years %in% report_times],
+  "给定起始糖代谢状态的五状态占有概率", height = "420px"))
+print(content1_state_occupancy_plot)
+```
+
+# 阶段 12：数值诊断、拟合优度与状态占有率校准
+
+本阶段保留删除粗化肾访视后的直接观察骨架 Pearson 局部描述，不报告完整模型的总体 p 值。不再计算完整似然score-residual及其bootstrap；bootstrap用于阶段11的转移概率和状态占有置信区间。
+状态占有图中由 Viterbi 推断的潜在状态必须标为模型派生，不写成纯观察值。
+
+```{r content1-calibration-and-gof, cache=FALSE, fig.width=11.5, fig.height=7.5, results='asis'}
+occupancy_times <- seq(0, max(panel$time_years), length.out = 50)
+prevalence <- content1_prevalence_cache(
+  final_fit, occupancy_times, config$paths$cache_dir, model_path,
+  fit_reused = cache_matches_endpoint && !isTRUE(config$model$refit_content1_models)
+)
+attr(final_fit, "ckd_endpoint_key") <- ckd_specification$key
+numerical_diagnostics <- msm_numerical_diagnostics(final_fit, selected_time_structure)
+save_csv_utf8(numerical_diagnostics, file.path(
+  config$paths$results_dir, "tables", "content1_numerical_diagnostics.csv"
+))
+censor_mapping <- content1_censor_mapping_table(final_fit)
+required_renal_mapping <- list(`91` = c(1L, 4L), `92` = c(2L, 4L), `93` = c(3L, 4L))
+for (code in names(required_renal_mapping)) {
+  if (!code %in% names(final_fit$cmodel$states_list) || !identical(
+    as.integer(final_fit$cmodel$states_list[[code]]), required_renal_mapping[[code]]
+  )) stop("The fitted content-1 renal censor mapping is invalid for code ", code, ".")
+}
+if (!content1_fit_uses_current_likelihood(final_fit)) {
+  stop("GOF reporting refused a content-1 fit from the superseded pci likelihood.")
+}
+save_csv_utf8(censor_mapping, file.path(
+  config$paths$results_dir, "tables", "content1_censor_state_mapping_audit.csv"
+))
+
+direct_panel <- panel[state %in% seq_len(final_fit$qmodel$nstates)]
+direct_interval_count <- sum(
+  direct_panel[, pmax(.N - 1L, 0L), by = patientid]$V1
+)
+full_interval_count <- sum(panel[, .N - 1L, by = patientid]$V1)
+coarse_visit_count <- panel[state %in% c(91L, 92L, 93L), .N]
+inserted_code <- attr(final_fit, "content1_piecewise_cutpoint_code")
+inserted_cutpoint_count <- if (is.null(inserted_code)) 0L else
+  sum(final_fit$data$mf[["(state)"]] == inserted_code)
+gof_coverage <- data.table::data.table(
+  metric = c(
+    "original_panel_rows", "full_likelihood_intervals", "coarsened_renal_visits",
+    "persons_with_coarsened_visits", "algebraic_cutpoint_rows",
+    "direct_observation_skeleton_rows", "direct_observation_skeleton_intervals",
+    "fitted_full_observed_log_likelihood"
+  ),
+  value = as.character(c(
+    nrow(panel), full_interval_count, coarse_visit_count,
+    panel[state %in% c(91L, 92L, 93L), data.table::uniqueN(patientid)],
+    inserted_cutpoint_count, nrow(direct_panel), direct_interval_count,
+    as.numeric(logLik(final_fit))
+  )),
+  interpretation = c(
+    "Original visits entering the interval-censored likelihood",
+    "Adjacent original-panel intervals entering the full likelihood",
+    "Visits represented by partial observation sets {glycaemic state,S4}",
+    "Subjects contributing at least one partial renal observation",
+    "Unobserved all-state rows used only to split intervals at pci cut points",
+    "Direct-state rows retained after partial observations are omitted",
+    "Intervals assessed by the direct-observation skeleton Pearson diagnostic",
+    "Likelihood fitted with all direct and coarsened observations"
+  )
+)
+save_csv_utf8(gof_coverage, file.path(
+  config$paths$results_dir, "tables", "content1_gof_coverage_audit.csv"
+))
+
+# msm::pearson.msm silently omits nonterminal partial observations and, after
+# deleting the pci split row, applies one period's Q across intervals that
+# cross the cut point.  Use a scoped implementation whose expected counts
+# call pmatrix.msm(t1=...) for each complete direct-state interval instead.
+direct_skeleton_pearson <- content1_direct_skeleton_pearson(
+  final_fit, panel,
+  timegroups = config$model$pearson_timegroups,
+  intervalgroups = config$model$pearson_intervalgroups
+)
+direct_skeleton_pearson_table <- direct_skeleton_pearson$summary
+direct_skeleton_pearson_table[,
+  full_interval_censored_likelihood_covered := FALSE
+]
+save_csv_utf8(direct_skeleton_pearson_table, file.path(
+  config$paths$results_dir, "tables",
+  "content1_direct_observation_skeleton_pearson_summary.csv"
+))
+direct_skeleton_local <- direct_skeleton_pearson$local
+direct_skeleton_local[, observed_transition := paste(
+  from_state, to_state, sep = "-"
+)]
+direct_skeleton_local[, diagnostic_scope := "Directly observed state skeleton only"]
+save_csv_utf8(direct_skeleton_local, file.path(
+  config$paths$results_dir, "tables",
+  "content1_direct_observation_skeleton_local_pearson_components.csv"
+))
+informative_transitions <- direct_skeleton_local[, .(
+  informative = any(expected > sqrt(.Machine$double.eps) | observed > 0)
+), by = observed_transition][informative == TRUE, observed_transition]
+direct_skeleton_display <- direct_skeleton_local[
+  observed_transition %chin% informative_transitions
+]
+time_ranges <- direct_skeleton_pearson$time_group_ranges
+time_range_labels <- stats::setNames(sprintf("[%.2f, %.2f]",
+  time_ranges$minimum_year, time_ranges$maximum_year), as.character(time_ranges$time_group))
+direct_skeleton_local_plot <- ggplot2::ggplot(
+  direct_skeleton_display,
+  ggplot2::aes(interval_group, time_group, fill = signed_pearson_component)
+) +
+  ggplot2::geom_tile(color = "white", linewidth = 0.2) +
+  ggplot2::facet_wrap(~observed_transition, ncol = 4) +
+  ggplot2::scale_y_discrete(labels = time_range_labels) +
+  ggplot2::scale_fill_gradient2(
+    low = "#315A7D", mid = "white", high = "#B9573D", midpoint = 0
+  ) +
+  project_labs(
+    title = "Direct-observation skeleton: local Pearson deviations",
+    subtitle = paste(
+      "Excludes all partial renal observations; this is not full-likelihood GOF.",
+      "Positive values indicate observed counts above model expectation"
+    ),
+    x = "Observation-interval group", y = "Follow-up-time group (observed years)",
+    caption = "Pairs with zero observed and expected counts in every group are omitted.",
+    fill = "Signed\nPearson"
+  ) + theme_project() + ggplot2::theme(panel.grid = ggplot2::element_blank())
+ggplot2::ggsave(
+  file.path(
+    config$paths$results_dir, "figures",
+    "content1_direct_observation_skeleton_local_pearson_components.png"
+  ),
+  direct_skeleton_local_plot, width = 11.5, height = 7.5, dpi = 360, bg = "white"
+)
+occupancy_support <- data.table::data.table(
+  time_years = occupancy_times,
+  occupancy_denominator = as.numeric(prevalence$Observed[, "Total"]),
+  model_assigned_non_ckd = rowSums(prevalence$Observed[, 1:3, drop = FALSE]),
+  model_assigned_ckd = as.numeric(prevalence$Observed[, 4])
+)
+save_csv_utf8(occupancy_support, file.path(config$paths$results_dir, "tables",
+  "content1_occupancy_denominator_support.csv"))
+print(html_table(occupancy_support, "占有率曲线各时间点的分母与模型派生状态计数", height = "340px"))
+cat(sprintf("<p>随访末端的占有率分母为 %d，其中非 CKD 状态仅 %d 人、CKD 状态 %d 人；吸收状态的保留与非 CKD 随访结束使尾部构成明显改变，不能据此认定总体 CKD 风险接近 100%%。</p>",
+  tail(occupancy_support$occupancy_denominator, 1),
+  tail(occupancy_support$model_assigned_non_ckd, 1), tail(occupancy_support$model_assigned_ckd, 1)))
+observed_occupancy <- data.table::as.data.table(prevalence$`Observed percentages`)
+expected_occupancy <- data.table::as.data.table(prevalence$`Expected percentages`)
+observed_occupancy[, `:=`(
+  time_years = occupancy_times,
+  series = "Viterbi-derived from observed panel"
+)]
+expected_occupancy[, `:=`(time_years = occupancy_times, series = "Model-predicted")]
+occupancy <- data.table::rbindlist(list(observed_occupancy, expected_occupancy))
+occupancy_long <- data.table::melt(
+  occupancy, id.vars = c("time_years", "series"),
+  variable.name = "state", value.name = "occupancy_percent"
+)
+save_csv_utf8(occupancy_long, file.path(config$paths$results_dir, "tables",
+  "content1_viterbi_and_expected_occupancy.csv"))
+occupancy_plot <- ggplot2::ggplot(
+  occupancy_long,
+  ggplot2::aes(time_years, occupancy_percent, color = state, linetype = series)
+) +
+  ggplot2::geom_line(linewidth = 0.75) +
+  project_labs(
+    title = "Viterbi-derived and model-predicted state occupancy",
+    subtitle = paste(
+      "The observed-panel series allocates partial renal observations using",
+      "the fitted model; it is not a purely observed state count"
+    ),
+    x = "Years since baseline", y = "State occupancy (%)",
+    color = "State", linetype = "Series",
+    caption = "Tail denominators decline sharply; counts include model-assigned states. See the support table."
+  ) + theme_project() +
+  ggplot2::scale_linetype_manual(values = c("Model-predicted" = "solid",
+    "Viterbi-derived from observed panel" = "dashed"),
+    labels = c("Model-predicted", "Viterbi-derived")) +
+  ggplot2::guides(
+    color = ggplot2::guide_legend(order = 1, nrow = 1),
+    linetype = ggplot2::guide_legend(order = 2, nrow = 1)
+  ) + ggplot2::theme(legend.box = "horizontal", legend.spacing.x = grid::unit(0.3, "cm"),
+    plot.caption = ggplot2::element_text(hjust = 0))
+ggplot2::ggsave(
+  file.path(
+    config$paths$results_dir, "figures",
+    "content1_viterbi_derived_expected_occupancy.png"
+  ),
+  occupancy_plot, width = 11.5, height = 7.5, dpi = 320, bg = "white"
+)
+print(html_table(numerical_diagnostics, "最终模型数值诊断", height = "240px"))
+print(html_table(
+  gof_coverage, "拟合优度诊断的数据覆盖范围", height = "360px"
+))
+print(html_table(
+  censor_mapping, "删失/粗化观测与兼容状态映射审计", height = "300px"
+))
+print(html_table(
+  direct_skeleton_pearson_table,
+  "直接观察骨架 Pearson 诊断（不是完整似然总体 GOF）",
+  height = "300px"
+))
+print(direct_skeleton_local_plot)
+print(occupancy_plot)
+```
+
+# 阶段 13：运行元数据与产物清单
+
+```{r content1-run-metadata, cache=FALSE, results='asis'}
+output_manifest <- data.table::data.table(
+  type = c("Panel", "Selected model", "Time structure", "Tables", "Figures"),
+  path = c(
+    cohort_path(config,"content1"),
+    model_path,
+    structure_path,
+    file.path(config$paths$results_dir, "tables"),
+    file.path(config$paths$results_dir, "figures")
+  )
+)
+run_metadata <- data.table::data.table(
+  item = c(
+    "Completed at", "R version", "CKD endpoint", "Glycemia definition", "q13",
+    "Time structure", "Likelihood implementation", "Pearson diagnostic scope"
+  ),
+  value = c(
+    format(Sys.time(), "%Y-%m-%d %H:%M:%S %Z"), R.version.string,
+    ckd_specification$key, glycemia_specification$key,
+    if (glycemia_specification$include_q13) "estimated" else "fixed at zero",
+    selected_time_structure, content1_markov_likelihood_version(),
+    "Direct-state skeleton only; not full interval-censored likelihood GOF"
+  )
+)
+save_csv_utf8(run_metadata, file.path(
+  config$paths$results_dir, "tables", "content1_run_metadata.csv"
+))
+print(html_table(run_metadata, "研究内容一运行元数据", height = "260px"))
+print(html_table(output_manifest, "主要产物位置", height = "260px"))
+```
+
+# 阶段 14：报告结束
+
+```{r content1-success-cleanup, cache=FALSE, echo=FALSE, results='asis'}
+cat("<p><strong>运行完成：</strong>本报告全部 R 阶段已执行完毕；各项分析结果见上方图表与状态记录。</p>")
+```
