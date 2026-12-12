@@ -3,7 +3,7 @@
 # An older checkpoint is imported only if its stored key is reproduced exactly with its own B.
 boot_extend_checkpoint <- function(fit, path_for, fingerprint_for, B, seed) {
   B <- as.integer(B)
-  key <- function(b) object_md5(list(version = gate_version(), bootstrap_gate = gate_bootstrap_version(),
+  key <- function(b) object_md5(list(version = "homogeneous_subject_v2",
     optimizer = fit$call$opt.method, estimates = fit$estimates,
     gradient_mode = getOption("kailuan.gradient_mode"),
     model_prediction = fingerprint_for(b), B = b, seed = seed))

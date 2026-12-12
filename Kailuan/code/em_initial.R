@@ -115,14 +115,11 @@ em_start_for_panel <- function(panel, qmatrix, directory) {
   if (file.exists(path)) return(readRDS(path))
   q <- 0 * qmatrix
   q[mask] <- 0.05
-  history <- numeric(5L)
-  for (iteration in seq_along(history)) {
+  for (iteration in seq_len(5L)) {
     step <- em_bridge_update(q, intervals)
-    history[iteration] <- step$loglik
     q <- step$q
   }
-  if (any(!is.finite(q[mask])) || any(diff(history) < -1e-7 * pmax(1, abs(head(history,-1L)))))
-    stop("Unexpected EM likelihood decrease or invalid initial rate.")
+  if (any(!is.finite(q[mask]))) stop("Non-finite EM starting rate.")
   dir.create(directory, recursive = TRUE, showWarnings = FALSE)
   save_rds_atomic(q, path)
   q

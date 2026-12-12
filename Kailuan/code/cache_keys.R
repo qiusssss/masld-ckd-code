@@ -1,7 +1,7 @@
 # Hash the executable dependencies of each scientific operation. Parsed code omits
 # source paths, comments and line endings. Rendering uses separate stage receipts.
 field_code_recipes <- function(code_dir) {
-  files <- file.path(code_dir, c("functions.R", "em_initial.R", "matrix_refit.R", "fit_gate.R", "fast_score.R", "cohorts.R"))
+  files <- file.path(code_dir, c("functions.R", "em_initial.R", "score_adapter.R", "model_core.R", "report_progress.R", "memory_retry.R", "boot_extend.R", "fast_score.R", "cohorts.R"))
   definitions <- list()
   for (file in files) for (expr in parse(file, keep.source = FALSE, encoding = "UTF-8")) {
     if (is.call(expr) && identical(expr[[1L]], quote(`<-`)) && is.symbol(expr[[2L]]))
@@ -27,8 +27,7 @@ field_code_recipes <- function(code_dir) {
   list(cohort = recipe(c("prepare_project_cohorts", "load_exposure_visits", "build_content1_panel",
       "apply_content1_glycemia_state_definition", "apply_ckd_analysis_aliases",
       "prepare_content2_panel", "prepare_content2_binary_panel")),
-    fit = recipe(c("make_qmatrix", "fit_content1_multistart", "fit_piecewise_compatible_null",
-      "model_comparison", "fit_stage_model_multistart_shared", "fit_no_covariate_reference",
+    fit = recipe(c("make_qmatrix", "fit_content1_multistart", "fit_stage_model_multistart_shared", "fit_no_covariate_reference",
       "fit_content2_sensitivity_model", "msm.optim.fieldnlm", "run_content2_subgroups",
       "fit_stage_model", "em_start_for_panel")),
     prediction = recipe(c("content1_probability_bootstrap", "content2_standardized_ckd_probabilities",
@@ -36,15 +35,13 @@ field_code_recipes <- function(code_dir) {
 }
 
 field_fit_options <- function(config) {
-  config$model[c("initialization_methods", "optimizer_checks", "pci_confirmed",
-    "pci_cutpoints_years",
-    "loglik_multistart_tolerance", "longitudinal_missing_method")]
+  config$model[c("initialization_methods", "optimizer_checks", "longitudinal_missing_method")]
 }
 
 field_rmd_fit_recipe <- function(path) {
   # Model-only blocks in these reports are bounded with two standalone comments.
   # Model inputs assembled outside these blocks (panels, formulas, constraints,
-  # time partitions, etc.) also have their own stage-specific fingerprints.
+  # etc.) also have their own stage-specific fingerprints.
   lines <- readLines(path, encoding = "UTF-8", warn = FALSE)
   starts <- which(lines == "# BEGIN MODEL RECIPE")
   ends <- which(lines == "# END MODEL RECIPE")
@@ -83,13 +80,14 @@ field_report_versions <- function(code_dir, config, data_hash, stage_files) {
   fit_keys <- vapply(fit_stages, function(stage) field_fit_recipe(
     file.path(code_dir, stage_files[[stage]]), config, recipes$fit), character(1))
   # Receipts govern HTML regeneration. They can safely include presentation code.
-  shared <- file.path(code_dir, c("functions.R", "em_initial.R", "matrix_refit.R", "fit_gate.R", "fast_score.R", "analysis_config.R",
+  shared <- file.path(code_dir, c("functions.R", "em_initial.R", "score_adapter.R", "model_core.R", "report_progress.R", "memory_retry.R", "boot_extend.R", "fast_score.R", "analysis_config.R",
     "cache_keys.R", "cohorts.R", "kailuan_import.R", "report_style.css", "../bootstrap/render_stage.R"))
   report_keys <- vapply(stages, function(stage) analysis_fingerprint(
     c(file.path(code_dir, stage_files[[stage]]), shared),
     list(data = data_hash, endpoint = config$ckd_endpoint, glycemia = config$glycemia_state,
-      split = config$model$pci_cutpoints_years, horizon = config$model$primary_times_years,
-      B = config$model$bootstrap_repetitions, seed = config$seed, accept_se = gate_accept_se(), fit = fit_keys[stage],
+      exploratory = config$kailuan$IFG56_EXPLORATORY,
+      q13 = config$kailuan$INCLUDE_Q13, horizon = config$model$primary_times_years,
+      B = config$model$bootstrap_repetitions, seed = config$seed, fit = fit_keys[stage],
       prediction = recipes$prediction), c("msm", "data.table")), character(1))
   list(fits = fit_keys, prediction = recipes$prediction, reports = report_keys)
 }

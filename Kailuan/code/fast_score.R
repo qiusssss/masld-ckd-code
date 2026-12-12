@@ -1,12 +1,8 @@
 # Exact gradient of msm's -2 log-likelihood for the five-state models of this project.
 #
-# msm differentiates one matrix exponential per observation and per parameter. Here the same
-# derivative is obtained from one Frechet derivative per distinct interval: for p = u' exp(A) w,
-# dp = trace(L(A, w u') dA), where L is the Frechet derivative of the exponential (Higham 2008, ch. 10).
-# All quantities are non-negative sums (A is shifted to be non-negative), so nothing is lost by
-# cancellation. Only the gradient is replaced: the model and the likelihood value stay msm's, and
-# every accepted fit is audited against numerical differentiation of msm's own likelihood.
-# Cut points and partially observed renal states are handled by forward-backward sums. Any other model uses msm's code.
+# [FRECHET] For p = u' exp(A) w, dp = trace(L(A, w u') dA).
+# Reuse one adjoint direction per interval for all rates. msm evaluates the likelihood.
+# Partially observed renal states use forward/backward sums. Other models use msm's gradient.
 
 fast_score_cache <- new.env(parent = emptyenv())
 fast_score_paths <- c("1-2","1-3","1-4","1-5","2-1","2-3","2-4","2-5","3-4","3-5")
@@ -19,10 +15,11 @@ fast_score_plan <- function(msmdata, qmodel, cmodel) {
   state <- mf[["(state)"]]; time <- mf[["(time)"]]; type <- mf[["(obstype)"]]; mm <- msmdata$mm.cov
   subject_weight <- msmdata$subject.weights
   old <- fast_score_cache$plan
-  if (!is.null(old) && identical(old$id$state, state) && identical(old$id$time, time) &&
+  if (!is.null(old) && identical(old$id$subject, mf[["(subject)"]]) &&
+      identical(old$id$sets, cmodel$states_list) && identical(old$id$state, state) && identical(old$id$time, time) &&
       identical(old$id$mm, mm) && identical(old$id$w, subject_weight) &&
       identical(old$id$imatrix, qmodel$imatrix) && identical(old$id$type, type)) return(old)
-  id <- list(state = state, time = time, mm = mm, w = subject_weight, imatrix = qmodel$imatrix, type = type)
+  id <- list(subject = mf[["(subject)"]], sets = cmodel$states_list, state = state, time = time, mm = mm, w = subject_weight, imatrix = qmodel$imatrix, type = type)
   bad <- function() { fast_score_cache$plan <- list(id = id, ok = FALSE); fast_score_cache$plan }
   if (is.matrix(state) || qmodel$nstates != 5L) return(bad())
   im <- t(qmodel$imatrix)
@@ -38,7 +35,7 @@ fast_score_plan <- function(msmdata, qmodel, cmodel) {
   first <- c(TRUE, subject[-1L] != subject[-n]); last <- c(first[-1L], TRUE)
   if (any(set & first)) return(bad())
   # A unit runs from one exact state to the next, or to the end of follow-up, through K - 1 partially
-  # observed rows (cut points, renal state unknown).
+  # observed rows (renal state unknown).
   index <- seq_len(n)
   exact_before <- c(0L, cummax(ifelse(set, 0L, index))[-n])
   ends <- which(!first & (!set | last))

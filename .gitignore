@@ -27,3 +27,15 @@ PROGRESS.html
 *.tar.gz
 !/Kailuan/offline_packages/manifest.csv
 !/Kailuan/runtime/manifest.csv
+# v2
+process_v2/
+result_v2/
+vwork_v2/
+vresult_v2/
+*.knit.md
+*.utf8.md
+*_files/
+*_cache/
+*.html
+*.Rproj.user/
+原始数据/

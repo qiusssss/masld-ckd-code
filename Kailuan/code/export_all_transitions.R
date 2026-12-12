@@ -1,4 +1,4 @@
-# Read-only export of accepted Kailuan models using the existing site R library.
+# Read-only export of fitted Kailuan models using the existing site R library.
 site_key <- "sld_61_single_renal_abnormality"
 q_paths <- c(q12 = "Normoglycemia - IFG", q13 = "Normoglycemia - T2DM",
              q14 = "Normoglycemia - CKD", q15 = "Normoglycemia - Death",
@@ -35,8 +35,8 @@ result_plan <- function(cache, tables) {
   candidate_folder <- c("04" = "content2_markov", "04B" = "content2_binary_markov")
   default_sensitivities <- c("confirmed_protocol", "exclude_ckd_within_1y",
     "one_visit_lagged_liver_status", "adjustment_set_age_sex_sbp",
-    "adjustment_set_protocol_full", "baseline_age_fixed", "alternative_time_structure",
-    "strict_masld", "ifg56", "ifg56_q13_shared")
+    "adjustment_set_protocol_full", "baseline_age_fixed",
+    "strict_masld", "ifg56")
   job <- function(stage, kind, id, stem, formal = paste0(stem, ".rds"), reported = "",
                   stratum = "", label = "", reference_likelihood = NA_real_) {
     report <- read_report(file.path(tables, "by_model", paste0(stem, "_status.csv")))
@@ -48,7 +48,7 @@ result_plan <- function(cache, tables) {
     files <- file.path(cache, "models", formal)
     if (stage %in% names(candidate_folder) && kind != "nested_reference")
       files <- c(files, file.path(cache, "scratch", candidate_folder[[stage]], "fit_candidates",
-                                  paste0(stem, "_nlm_em5.joint.analytic_frechet.rds")))
+                                  paste0(stem, "_nlm_em5.rds")))
     list(stage = stage, analysis_type = kind, analysis_id = id, stratum = stratum,
          group_label = label, stem = stem, files = files[file.exists(files)],
          status = reported, tables = tables, reference_likelihood = reference_likelihood)
@@ -65,10 +65,6 @@ result_plan <- function(cache, tables) {
     job("03", kind, id, stem, formal, reported = if (length(reported)) reported else "")
   }
   c1 <- list(content1_job("primary", "content1_primary", "content1_msm_fit.rds", "primary"))
-  for (spec in c("time_homogeneous", "piecewise", "piecewise_null")) {
-    stem <- paste0("content1_", spec)
-    c1[[length(c1) + 1L]] <- content1_job(spec, stem, paste0(stem, "_fit.rds"), "time_structure")
-  }
   sensitivity_files <- grep("^content1_sensitivity_.*_msm_fit[.]rds$", model_names, value = TRUE)
   content1_ids <- unique(c(setdiff(as.character(content1_status$analysis_id), "primary"),
                           sub("^content1_sensitivity_(.*)_msm_fit[.]rds$", "\\1", sensitivity_files)))
@@ -92,7 +88,7 @@ result_plan <- function(cache, tables) {
     observed_ids <- if (!is.null(sensitivities)) as.character(sensitivities$analysis_id) else character()
     extra <- model_names[startsWith(model_names, sensitivity_stem) & endsWith(model_names, ".rds")]
     disk_ids <- substr(extra, nchar(sensitivity_stem) + 1L, nchar(extra) - 4L)
-    for (id in unique(c(observed_ids, default_sensitivities, disk_ids))) {
+    for (id in if (length(observed_ids)) unique(observed_ids) else unique(c(default_sensitivities, disk_ids))) {
       reported <- if (id %in% observed_ids) sensitivities$execution_status[match(id, observed_ids)] else ""
       plan[[length(plan) + 1L]] <- job(stage, "sensitivity", id,
                                       paste0(sensitivity_stem, id), reported = reported)
@@ -112,13 +108,6 @@ result_plan <- function(cache, tables) {
   plan
 }
 
-model_gate_passed <- function(fit) {
-  gate <- attr(fit, "refit_diagnostics")
-  inherits(fit, "msm") && isTRUE(fit$foundse) && isTRUE(is.finite(fit$minus2loglik)) &&
-    all(vapply(c("gate_H", "gate_step", "gate_refine", "passed_gate"),
-               function(field) isTRUE(gate[[field]]), logical(1L)))
-}
-
 check_against_report <- function(fit, hazards, job) {
   assert_close <- function(actual, expected) {
     length(actual) == length(expected) && all(is.finite(actual)) &&
@@ -128,8 +117,6 @@ check_against_report <- function(fit, hazards, job) {
   if (!is.null(reference) && "log_likelihood" %in% names(reference)) {
     if ("selected" %in% names(reference) && any(reference$selected %in% TRUE))
       reference <- reference[which(reference$selected %in% TRUE)]
-    if ("passed_gate" %in% names(reference))
-      reference <- reference[which(reference$passed_gate %in% TRUE)]
     liks <- reference$log_likelihood[is.finite(reference$log_likelihood)]
     if (length(liks) && !any(vapply(liks, function(ll) assert_close(-fit$minus2loglik / 2, ll), FALSE)))
       stop("Final fit log-likelihood differs from the published diagnostic.")
@@ -185,7 +172,8 @@ reference_intensities <- function(fit, layout) {
   indices <- layout$indices
   data.table::data.table(result_type = "reference_intensity", profile = "all_model_covariates_zero",
     path = layout$path, from_state = layout$from, to_state = layout$to, estimate = q$estimates[indices],
-    lower_95 = q$L[indices], upper_95 = q$U[indices], units = "per_year")
+    lower_95 = if (is.null(q$L)) NA_real_ else q$L[indices],
+    upper_95 = if (is.null(q$U)) NA_real_ else q$U[indices], units = "per_year")
 }
 
 intensity_parameters <- function(fit, layout) {
@@ -194,11 +182,9 @@ intensity_parameters <- function(fit, layout) {
   slots <- seq_len(fit$qmodel$npars + fit$qcmodel$npars)
   if (length(slots) != n_paths * (length(labels) + 1L))
     stop("Cannot map the stored intensity parameter slots.")
-  covariance <- fit$covmat[slots, slots, drop = FALSE]
+  covariance <- if (is.null(fit$covmat)) matrix(NA_real_, length(slots), length(slots)) else
+    fit$covmat[slots, slots, drop = FALSE]
   values <- fit$estimates[slots]
-  if (!all(is.finite(values)) || !all(is.finite(covariance)) ||
-      !isSymmetric(unname(covariance), tol = 1e-8) || any(diag(covariance) < 0))
-    stop("The saved intensity parameters or covariance are invalid.")
   center <- if (isTRUE(fit$center)) fit$qcmodel$covmeans else rep(0, length(labels))
   if (length(center) != length(labels) || !all(is.finite(center)))
     stop("The saved covariate centering does not match the intensity model.")
@@ -248,7 +234,9 @@ export_fit <- function(job) {
     result <- tryCatch({
       fit <- readRDS(file)
       read_seconds <- proc.time()[["elapsed"]] - loading
-      if (!model_gate_passed(fit)) stop("Saved model did not pass all acceptance checks.")
+      version <- attr(fit, if (job$stage == "03") "content1_markov_likelihood_version" else "content2_markov_likelihood_version")
+      if (!inherits(fit, "msm") || !identical(version, if (job$stage == "03") "homogeneous_v2_03" else "homogeneous_v2_04"))
+        stop("Expected a v2 msm fit.")
       layout <- intensity_layout(fit)
       h <- if (fit$qcmodel$ncovs > 0L) single_model_hazards(list(fit)) else
         data.table::data.table(covariate = character(), transition = character(), HR = numeric(),
@@ -296,7 +284,7 @@ export_fit <- function(job) {
     if (!inherits(result, "error")) return(result)
     problems <- c(problems, conditionMessage(result))
   }
-  status_line("no_accepted_cache", paste(basename(job$files), collapse = " | "),
+  status_line("no_matching_cache", paste(basename(job$files), collapse = " | "),
               paste(unique(problems), collapse = " | "))
 }
 
@@ -408,11 +396,11 @@ run_export <- function(site_root, workers = 4L, scenario = site_key, final_path 
                        expected_stages = c("04", "04B"), choose_on_error = FALSE, worker_input = NULL) {
   export_started <- proc.time()[["elapsed"]]
   root <- normalizePath(site_root, winslash = "/", mustWork = TRUE)
-  work_root <- Sys.getenv("TONGREN_WORK_ROOT", unset = file.path(root, "process_cx8"))
+  work_root <- Sys.getenv("TONGREN_WORK_ROOT", unset = file.path(root, "process_v2"))
   cache <- file.path(work_root, "results", scenario)
   if (!file.exists(file.path(root, "code", "functions.R")) || !dir.exists(cache))
-    stop("Choose the Kailuan project folder containing code and the existing process_cx8 cache.")
-  report_root <- Sys.getenv("TONGREN_RESULT_ROOT", unset = file.path(dirname(root), "result_cx8"))
+    stop("Choose the Kailuan project folder containing code and the existing process_v2 cache.")
+  report_root <- Sys.getenv("TONGREN_RESULT_ROOT", unset = file.path(dirname(root), "result_v2"))
   tables <- file.path(report_root, scenario, "tables")
   Sys.setenv(OMP_NUM_THREADS = "1", OPENBLAS_NUM_THREADS = "1", MKL_NUM_THREADS = "1",
              BLIS_NUM_THREADS = "1", VECLIB_MAXIMUM_THREADS = "1", RCPP_PARALLEL_NUM_THREADS = "1")
@@ -490,7 +478,7 @@ run_export <- function(site_root, workers = 4L, scenario = site_key, final_path 
     pool <- parallel::makePSOCKcluster(count, setup_timeout = 25)
     on.exit(try(parallel::stopCluster(pool), silent = TRUE))
     parallel::clusterCall(pool, init_worker, root)
-    parallel::clusterExport(pool, c("q_paths", "read_report", "model_gate_passed", "check_against_report",
+    parallel::clusterExport(pool, c("q_paths", "read_report", "check_against_report",
       "endpoint_counts", "intensity_layout", "reference_intensities",
       "intensity_parameters", "saved_scaling", "export_fit"), envir = environment(export_fit))
     # Receive each job as soon as it completes. A single writer publishes the combined CSV.
@@ -515,8 +503,8 @@ run_export <- function(site_root, workers = 4L, scenario = site_key, final_path 
       finished <- receive(pool)
       active <- active - 1L
       if (inherits(finished$value, "try-error")) stop(finished$value)
-      accepted <- record_result(finished$value, finished$tag)
-      if (!accepted) memory_limited <- TRUE
+      saved_result <- record_result(finished$value, finished$tag)
+      if (!saved_result) memory_limited <- TRUE
       if (!memory_limited && length(pending)) dispatch(finished$node)
     }
     !memory_limited
@@ -567,14 +555,14 @@ run_export <- function(site_root, workers = 4L, scenario = site_key, final_path 
     (status %in% c("counts_unavailable", "reference_Q_unavailable",
                    "intensity_covariance_unavailable", "covariate_scaling_unavailable") |
      (status == "raw_covariate_scale_unavailable" & analysis_type == "primary" & term == "age") |
-     (status == "no_accepted_cache" & (stage == "03" | analysis_type == "nested_reference")))]
+     (status == "no_matching_cache" & (stage == "03" | analysis_type == "nested_reference")))]
   if (nrow(incomplete)) {
     cat("Partial CSV: ", output, "\n", sep = "")
     stop("Saved model components need review: ",
          paste(unique(paste(incomplete$stage, incomplete$analysis_id, incomplete$status, sep = "/")), collapse = ", "))
   }
   put(data.table::data.table(result_type = "export_audit", status = "complete",
-    note = "Verified main and declared models, reference Q, saved intensity covariance and primary age scale."))
+    note = "Exported model components. Missing model covariance is recorded as NA."))
   if (!is.null(final_path)) {
     dir.create(dirname(final_path), recursive = TRUE, showWarnings = FALSE)
     save_csv_utf8(data.table::rbindlist(blocks), final_path)

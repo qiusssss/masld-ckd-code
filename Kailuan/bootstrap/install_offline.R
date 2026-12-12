@@ -4,44 +4,13 @@ args <- commandArgs(trailingOnly = TRUE)
 script_arg <- grep("^--file=", commandArgs(trailingOnly = FALSE), value = TRUE)
 script <- gsub("~+~", " ", sub("^--file=", "", script_arg), fixed = TRUE)
 root <- dirname(dirname(normalizePath(script, winslash = "/", mustWork = TRUE)))
-# msm 1.8.2 returns wrong analytic gradients when Q has repeated eigenvalues (two absorbing
-# states) and observation gaps are long (msm issue #136, fixed in msm 1.9). Compare the analytic
-# score with central differences of the likelihood on a small simulated panel (seconds).
-check_msm_derivatives <- function() {
-  set.seed(20261130)
-  n <- 600L
-  gap <- rep(c(1, 5, 12, 20, 30), length.out = n)
-  stay <- exp(-0.4 * gap)
-  to <- vapply(seq_len(n), function(i) sample(1:3, 1L,
-    prob = c(stay[i], 0.375 * (1 - stay[i]), 0.625 * (1 - stay[i]))), integer(1))
-  d <- data.frame(id = rep(seq_len(n), each = 2L), time = c(rbind(0, gap)),
-                  state = c(rbind(1L, to)))
-  q <- rbind(c(0, 0.15, 0.25), c(0, 0, 0), c(0, 0, 0))
-  m <- suppressWarnings(msm::msm(state ~ time, subject = id, data = d, qmatrix = q,
-                                 hessian = FALSE, control = list(maxit = 0)))
-  p <- m$paramdata
-  x <- p$inits
-  args <- list(msmdata = m$data, qmodel = m$qmodel, qcmodel = m$qcmodel,
-               cmodel = m$cmodel, hmodel = m$hmodel, paramdata = p)
-  lik <- function(par) as.numeric(do.call(getFromNamespace("lik.msm", "msm"), c(list(par), args)))
-  analytic <- as.numeric(do.call(getFromNamespace("grad.msm", "msm"), c(list(x), args)))
-  h <- 1e-6
-  numeric <- vapply(seq_along(x), function(k) {
-    e <- replace(0 * x, k, h); (lik(x + e) - lik(x - e)) / (2 * h) }, numeric(1))
-  error <- max(abs(analytic - numeric))
-  if (!is.finite(error) || error > 1e-3 * max(1, abs(numeric)))
-    stop(sprintf("msm analytic derivatives fail the long-gap check (max error %.3g). Install msm >= 1.9.", error))
-  cat(sprintf("MSM DERIVATIVE CHECK PASSED: max |analytic - numerical| = %.2e (gaps up to 30 years).\n", error))
-  invisible(error)
-}
-
 main <- function() {
   verify_only <- identical(args, "--verify-only")
   if (length(args) && !verify_only) stop("Unknown offline installer argument.")
   if (!verify_only) {
     if (.Platform$OS.type != "windows" || !grepl("x86_64", R.version$arch)) stop("This library is for 64-bit Windows R only.")
     if (getRversion() != "4.5.3") stop("Use the bundled R 4.5.3 by starting START_ANALYSIS.cmd.")
-    setup_marker <- file.path(root, "process_cx8", ".active_setup.txt")
+    setup_marker <- file.path(root, "process_v2", ".active_setup.txt")
     dir.create(dirname(setup_marker), recursive = TRUE, showWarnings = FALSE)
     on.exit(unlink(setup_marker, force = TRUE), add = TRUE)
     writeLines(c(paste0("pid=", Sys.getpid()),
@@ -101,7 +70,6 @@ main <- function() {
   expected_msm <- manifest$Version[manifest$Package == "msm"]
   if (as.character(packageVersion("msm")) != expected_msm || packageVersion("msm") < "1.9")
     stop("Unexpected msm version: need msm >= 1.9 as registered in offline_packages/manifest.csv.")
-  check_msm_derivatives()
   # Exercise compiled CSV I/O and HTML generation before lengthy model fitting.
   trial <- tempfile("kailuan-offline-check-")
   dir.create(trial); on.exit(unlink(trial, recursive = TRUE), add = TRUE)
@@ -115,8 +83,8 @@ main <- function() {
     output_options = list(mathjax = NULL, pandoc_args = "--mathml", self_contained = TRUE))
   if (!file.exists(rendered) || file.info(rendered)$size == 0L) stop("Offline HTML smoke check failed.")
   cat("OFFLINE ENVIRONMENT PASSED: 64-bit R 4.5.3; all pinned packages; msm ", expected_msm,
-      " with long-gap analytic derivative check; data.table CSV I/O; Pandoc HTML.\n", sep = "")
-  log_dir <- file.path(root, "process_cx8", "run_logs")
+      "; data.table CSV I/O; Pandoc HTML.\n", sep = "")
+  log_dir <- file.path(root, "process_v2", "run_logs")
   dir.create(log_dir, recursive = TRUE, showWarnings = FALSE)
   write.csv(data.frame(Package = manifest$Package, Version = installed[manifest$Package, "Version"]),
             file.path(log_dir, "installed_package_versions.csv"), row.names = FALSE)

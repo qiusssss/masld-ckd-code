@@ -122,8 +122,8 @@ try {
     if (!$ownsMutex) { throw '这个分析包已经在运行。请保留原来的运行窗口，不要重复启动；原有进度页未被覆盖。' }
     # Recover before touching the package library. A controller can die while
     # its stage child is still writing caches, so check both independent markers.
-    $lockDir = Join-Path $root 'process_cx8\.analysis_lock'
-    $processDir = Join-Path $root 'process_cx8'
+    $lockDir = Join-Path $root 'process_v2\.analysis_lock'
+    $processDir = Join-Path $root 'process_v2'
     $markers = @((Join-Path $processDir '.active_setup.txt'), (Join-Path $processDir '.active_stage.txt'))
     if (Test-Path -LiteralPath $processDir) {
         $markers += @(Get-ChildItem -LiteralPath $processDir -Filter '.active_stage_*.txt' -File -Force | ForEach-Object { $_.FullName })
@@ -153,11 +153,11 @@ try {
     $mayWriteProgress = $true
     Write-PreparationProgress 'running' '正在启动，接下来会自动完成环境和数据接口检查。'
 
-    $logs = Join-Path $root 'process_cx8\run_logs'
+    $logs = Join-Path $root 'process_v2\run_logs'
     New-Item -Path $logs -ItemType Directory -Force | Out-Null
     $stamp = $runToken.Substring(0, 12)
     $log = Join-Path $logs ($stamp + '_bootstrap.log')
-    $progressLogRelative = 'process_cx8/run_logs/' + [System.IO.Path]::GetFileName($log)
+    $progressLogRelative = 'process_v2/run_logs/' + [System.IO.Path]::GetFileName($log)
     Start-Transcript -Path $log -Force | Out-Null
     $transcriptStarted = $true
     if ($windowsHost) {
@@ -225,7 +225,7 @@ public static extern uint SetThreadExecutionState(uint flags);
             $installerLog = Join-Path $logs 'R_install.log'
             $installerArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', '/SP-', '/TASKS=', ('/DIR="' + $rHome + '"'), ('/LOG="' + $installerLog + '"'))
             $proc = Start-Process -FilePath $installer -ArgumentList $installerArgs -Wait -PassThru
-            if ($proc.ExitCode -ne 0) { throw ('R installation failed, code ' + $proc.ExitCode + '. See process_cx8\run_logs\R_install.log') }
+            if ($proc.ExitCode -ne 0) { throw ('R installation failed, code ' + $proc.ExitCode + '. See process_v2\run_logs\R_install.log') }
             if (!(Test-Path -LiteralPath $rscript)) { throw 'Rscript.exe is unavailable after installation.' }
             Set-Content -LiteralPath $rReady -Value $rArchiveHash -Encoding ASCII
         }
@@ -256,12 +256,12 @@ public static extern uint SetThreadExecutionState(uint flags);
     $env:OMP_NUM_THREADS='1'; $env:OPENBLAS_NUM_THREADS='1'; $env:MKL_NUM_THREADS='1'
     $env:VECLIB_MAXIMUM_THREADS='1'; $env:BLIS_NUM_THREADS='1'; $env:RCPP_PARALLEL_NUM_THREADS='1'
     $setupLog = Join-Path $logs ($stamp + '_setup.log')
-    $progressLogRelative = 'process_cx8/run_logs/' + [System.IO.Path]::GetFileName($setupLog)
+    $progressLogRelative = 'process_v2/run_logs/' + [System.IO.Path]::GetFileName($setupLog)
     Write-PreparationProgress 'running' '正在自动安装/核验项目R包，并试读CSV、试生成HTML；无需手工检查。'
     $installExit = Invoke-RLogged $rscript (Join-Path $PSScriptRoot 'install_offline.R') $setupLog
     if ($installExit -ne 0) { throw ("离线环境准备失败，尚未开始正式分析。`n" + $lastNativeDetail) }
     $runnerLog = Join-Path $logs ($stamp + '_runner.log')
-    $progressLogRelative = 'process_cx8/run_logs/' + [System.IO.Path]::GetFileName($runnerLog)
+    $progressLogRelative = 'process_v2/run_logs/' + [System.IO.Path]::GetFileName($runnerLog)
     $env:KAILUAN_BOOTSTRAP_LOG=$progressLogRelative
     Write-PreparationProgress 'running' '环境检查通过，正在按所选模式核验代码和数据接口。'
     $exitCode = Invoke-RLogged $rscript (Join-Path $root 'code\run_analysis.R') $runnerLog $AnalysisArgs

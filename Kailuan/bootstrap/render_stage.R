@@ -16,7 +16,7 @@ run_stage <- function() {
   setwd(code_dir)
   # Kept outside the parent's lock: survives the controller dying while this
   # stage is still writing a cache, and is removed only by this child on exit.
-  active_marker <- file.path(project_root, "process_cx8", paste0(".active_stage_", stage, ".txt"))
+  active_marker <- file.path(project_root, "process_v2", paste0(".active_stage_", stage, ".txt"))
   Sys.setenv(KL_STAGE_MARKER = active_marker)
   stage_token <- basename(result_file)
   Sys.setenv(KL_STAGE_TOKEN = stage_token)
@@ -54,7 +54,7 @@ run_stage <- function() {
   if (length(rendered) != 1L || !file.exists(rendered) || file.info(rendered)$size <= 0L) {
     stop("Stage ", stage, " did not produce a non-empty HTML file.")
   }
-  if (basename(config$paths$reports_dir)=="vresult_cx8") {
+  if (basename(config$paths$reports_dir)=="vresult_v2") {
     html <- readLines(rendered,warn=FALSE,encoding="UTF-8")
     where <- grep("<body[^>]*>",html)
     if(length(where)!=1L) stop("Cannot mark rehearsal HTML unambiguously.")

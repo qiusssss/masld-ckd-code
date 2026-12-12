@@ -1,6 +1,6 @@
 # Sourced by the single locked controller. Reports contain aggregate counts.
 site_disk_and_restart <- function(root,log_dir) {
-  dirs <- c(file.path(dirname(root),"result_cx8"), file.path(root,c("process_cx8/shared","process_cx8/derived","process_cx8/results","vwork_cx8","vresult_cx8")))
+  dirs <- c(file.path(dirname(root),"result_v2"), file.path(root,c("process_v2/shared","process_v2/derived","process_v2/results","vwork_v2","vresult_v2")))
   for(dir in dirs){
     dir.create(dir,recursive=TRUE,showWarnings=FALSE)
     f <- tempfile("site-io-",tmpdir=dir,fileext=".rds")

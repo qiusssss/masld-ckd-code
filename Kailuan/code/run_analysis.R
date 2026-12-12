@@ -17,8 +17,8 @@ progress_owner_meta <- function() paste0(
 write_early_progress <- function(state, detail = "") {
   if (!isTRUE(run_context$may_write) || is.null(run_context$root)) return(invisible(NULL))
   # A direct R invocation may start just after this process releases its lock.
-  # Never replace a newer process_cx8's page while reporting an earlier failure.
-  lock <- file.path(run_context$root, "process_cx8", ".analysis_lock")
+  # Never replace a newer process_v2's page while reporting an earlier failure.
+  lock <- file.path(run_context$root, "process_v2", ".analysis_lock")
   if (dir.exists(lock)) {
     owner <- tryCatch(readLines(file.path(lock, "owner.txt"), warn = FALSE), error = function(e) character())
     if (!paste0("pid=", Sys.getpid()) %in% owner) return(invisible(NULL))
@@ -55,11 +55,11 @@ run_render_process <- function(job, slots) {
   result
 }
 
-# 03 (and the independent 02) start at once. As soon as 03 has saved its accepted main model, 04 and
+# 03 (and the independent 02) start at once. As soon as 03 has saved its main model, 04 and
 # 04B can start beside it. Reserve actual slots for unfinished reports.
 run_shared_reports <- function(first, later, later_stages, marker, workers, started, finished,
                                execute = run_render_process) {
-  path <- file.path(run_context$root, "process_cx8", "slots", "report_reservations.rds")
+  path <- file.path(run_context$root, "process_v2", "slots", "report_reservations.rds")
   dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE)
   old_reservations <- Sys.getenv("KL_REPORT_RESERVATIONS")
   Sys.setenv(KL_REPORT_RESERVATIONS = path)
@@ -189,16 +189,16 @@ main <- function() {
   project_root <- dirname(code_dir)
   Sys.setenv(KAILUAN_DATA_ROOT = dirname(project_root))
   run_context$root <- project_root
-  formal_result <- file.path(dirname(project_root), "result_cx8")
+  formal_result <- file.path(dirname(project_root), "result_v2")
   relative_to_project <- function(paths) {
     paths <- normalizePath(paths, winslash="/", mustWork=TRUE)
     inside <- startsWith(paths, paste0(project_root, "/"))
     if (any(!inside & !startsWith(paths, paste0(formal_result, "/"))))
       stop("Unexpected artifact location.")
     ifelse(inside, substring(paths, nchar(project_root) + 2L),
-           paste0("../result_cx8/", substring(paths, nchar(formal_result) + 2L)))
+           paste0("../result_v2/", substring(paths, nchar(formal_result) + 2L)))
   }
-  work_root <- normalizePath(file.path(project_root, "process_cx8"), winslash = "/", mustWork = FALSE)
+  work_root <- normalizePath(file.path(project_root, "process_v2"), winslash = "/", mustWork = FALSE)
   lock_dir <- file.path(work_root, ".analysis_lock")
   if (length(list.files(work_root, pattern = "^[.]active_(stage(_[[:alnum:]]+)?|setup)[.]txt$", all.files = TRUE))) {
     stop("A prior stage/setup marker exists. Run START_ANALYSIS.cmd; it checks active processes and safely recovers stale markers.")
@@ -255,7 +255,7 @@ main <- function() {
       if (!file.rename(bak,target)) stop("Cannot restore last complete output: ",bak)
     }
   }
-  for(folder in c("process_cx8","vwork_cx8","vresult_cx8")) recover_previous(file.path(project_root,folder))
+  for(folder in c("process_v2","vwork_v2","vresult_v2")) recover_previous(file.path(project_root,folder))
   result_scenarios <- list.dirs(formal_result, full.names=TRUE, recursive=FALSE)
   for(folder in result_scenarios[grepl("^(sld|masld_strict)_(56|61)_", basename(result_scenarios))])
     recover_previous(folder)
@@ -285,6 +285,9 @@ main <- function() {
   flags <- c("RUN_IFG_56_SENSITIVITY","RUN_CONTENT1",
              "RUN_DYNAMIC","RUN_BINARY","RUN_BASELINE")
   for (name in flags) stopifnot(is.logical(settings[[name]]),length(settings[[name]])==1L,!is.na(settings[[name]]))
+  if (length(settings$IFG56_EXPLORATORY) &&
+      !all(settings$IFG56_EXPLORATORY %in% names(q13_sensitivity_models)))
+    stop("Unknown IFG56_EXPLORATORY model in KAILUAN_SETTINGS.R.")
   definitions <- "single_fpg"
   exposures <- "sld"
   stopifnot(length(exposures)>0L,length(definitions)>0L)
@@ -317,7 +320,7 @@ main <- function() {
   if (quick) site_disk_and_restart(project_root,log_dir)
   if (pilot) {
     full_path <- cfg$paths$tongren_long_clean_rds
-    Sys.setenv(TONGREN_WORK_ROOT=file.path(project_root,"vwork_cx8"),TONGREN_RESULT_ROOT=file.path(project_root,"vresult_cx8"),
+    Sys.setenv(TONGREN_WORK_ROOT=file.path(project_root,"vwork_v2"),TONGREN_RESULT_ROOT=file.path(project_root,"vresult_v2"),
                KAILUAN_SHORT_RUN="1")
     site_prepare_sample(full_path,code_dir)
   }
@@ -339,23 +342,22 @@ main <- function() {
     if(settings$RUN_DYNAMIC) "04", if(settings$RUN_BINARY) "04B")
   if (any(selected != "02") && !quick && !("--preflight" %in% arguments)) {
     Sys.setenv(TONGREN_GLYCEMIA_STATE=definitions[1],KAILUAN_EXPOSURE=exposures[1])
-    if (isTRUE(settings$USE_FILLED_CHOICE)) {
-      cat("Time model and q13 entered by the user; no comparison is run.\n")
+    if (!is.null(settings$Q13_OVERRIDE)) {
+      cat("q13 set by Q13_OVERRIDE.\n")
     } else {
-      # Six models (five cut points and homogeneous), then q13 under the chosen one; then everything else.
-      write_early_progress("running","正在比较 6 个时间模型（仅 em5 初值），选定后审计 q13，再自动继续。")
+      write_early_progress("running","正在比较齐性模型下 q13 自由估计和固定为零。")
       cfg <- load_analysis_config(code_dir)
       cfg$ckd_endpoint$sensitivity_keys <- intersect(cfg$ckd_endpoint$sensitivity_keys, "confirmed_protocol")
       invisible(prepare_project_cohorts(cfg,c(cfg$ckd_endpoint$primary_key,cfg$ckd_endpoint$sensitivity_keys),data_hash,code_dir))
-      split_log <- file.path(log_dir, paste0(run_id, "_split.log"))
-      split_result <- file.path(log_dir, paste0(run_id, "_split.result.rds"))
-      unlink(split_result)
+      q13_log <- file.path(log_dir, paste0(run_id, "_q13.log"))
+      q13_result <- file.path(log_dir, paste0(run_id, "_q13.result.rds"))
+      unlink(q13_result)
       status <- system2(file.path(R.home("bin"), if (.Platform$OS.type == "windows") "Rscript.exe" else "Rscript"),
-        c("--vanilla", shQuote(file.path(code_dir, "split_stage.R")), shQuote(code_dir), shQuote(split_log), shQuote(split_result), workers), stdout="", stderr="")
-      answer <- if (file.exists(split_result)) readRDS(split_result) else list(ok=FALSE,error=paste("split process exit",status))
-      unlink(split_result)
-      if (!isTRUE(answer$ok)) stop("Time-model comparison failed: ", answer$error)
-      cat("CHOSEN: ", answer$value, "\nTables: ", file.path(work_root, "split"), "\n", sep="")
+        c("--vanilla", shQuote(file.path(code_dir, "q13_stage.R")), shQuote(code_dir), shQuote(q13_log), shQuote(q13_result), workers), stdout="", stderr="")
+      answer <- if (file.exists(q13_result)) readRDS(q13_result) else list(ok=FALSE,error=paste("q13 process exit",status))
+      unlink(q13_result)
+      if (!isTRUE(answer$ok)) stop("q13 comparison failed: ", answer$error)
+      cat("CHOSEN: ", answer$value, "\nTables: ", file.path(work_root, "q13"), "\n", sep="")
     }
     cfg <- load_analysis_config(code_dir)
     versions <- field_report_versions(code_dir, cfg, data_hash, stage_files)
@@ -390,7 +392,7 @@ main <- function() {
   }
   save_csv_utf8(rbindlist(manifest),file.path(cfg$paths$work_root,"data","cohort_counts.csv"))
   if (quick || "--preflight" %in% arguments || !length(selected)) {
-    write_early_progress("completed","项目分析数据集已保存，访视按轮次及各分析集人数见 process_cx8/data。")
+    write_early_progress("completed","项目分析数据集已保存，访视按轮次及各分析集人数见 process_v2/data。")
     cat("PROJECT DATA READY. ",if(quick) "QUICK CHECK PASSED.", "\n")
     return(invisible(NULL))
   }
@@ -398,7 +400,7 @@ main <- function() {
   rownames(nodes) <- NULL
   nodes$worker_slots <- 0L
   nodes$status <- "waiting"; nodes$started <- ""; nodes$finished <- ""; nodes$html <- ""; nodes$error <- ""
-  nodes$log <- paste0("process_cx8/run_logs/", run_id, "_", gsub("/", "__", nodes$key), ".log")
+  nodes$log <- paste0("process_v2/run_logs/", run_id, "_", gsub("/", "__", nodes$key), ".log")
   tables_path <- file.path("..", basename(cfg$paths$reports_dir),
     sub("/[^/]+$", "", nodes$key), "tables", "by_model")
   escape <- function(x) {
@@ -424,11 +426,11 @@ main <- function() {
       "table{border-collapse:collapse;width:100%}td,th{padding:12px;text-align:left;border-bottom:1px solid #ddd}",
       ".running{color:#175fbb}.completed{color:#157044}.failed{color:#b32727}progress{width:100%;height:28px}</style>",
       "<h1>",mode_label,"</h1><p>已完成 ", done, " / ", nrow(nodes), " 个报告阶段；当前页面每 10 秒刷新。</p>",
-      "<progress max='", nrow(nodes), "' value='", done, "'></progress><p>阶段进度不是预计耗时比例。模型和 Bootstrap 的详细进度请看运行窗口及 process_cx8/run_logs。</p>",
+      "<progress max='", nrow(nodes), "' value='", done, "'></progress><p>阶段进度不是预计耗时比例。模型和 Bootstrap 的详细进度请看运行窗口及 process_v2/run_logs。</p>",
       "<p>本次运行：", run_id, "；并行上限：", workers, "；更新：", Sys.time(), "</p>",
       "<table><tr><th>顺序</th><th>阶段</th><th>计算工位</th><th>状态</th><th>开始</th><th>完成</th><th>报告/日志/错误</th></tr>",
       paste(rows, collapse = ""), "</table><p>completed=完成；running=运行中；waiting=待运行；failed=失败；blocked=前置模型未完成；not_estimable=样本或数值诊断不支持估计。",
-      "每次启动从 01 顺序检查；完成的科学计算由各模块按指纹复用缓存。本版运行断点保存在 process_cx8。</p></html>")
+      "每次启动从 01 顺序检查；完成的科学计算由各模块按指纹复用缓存。本版运行断点保存在 process_v2。</p></html>")
     writeLines(enc2utf8(page), file.path(project_root, "PROGRESS.html"), useBytes = TRUE)
   }
   dir.create(cfg$paths$reports_dir,recursive=TRUE,showWarnings=FALSE)
@@ -524,7 +526,7 @@ main <- function() {
     nodes$finished[index] <<- as.character(Sys.time())
     if (inherits(outcome, "error")) {
       nodes$error[index] <<- conditionMessage(outcome)
-      nodes$status[index] <<- if (grepl("joint numerical acceptance gate|Content-2 model selection failed",
+      nodes$status[index] <<- if (grepl("Content-2 model selection failed",
         nodes$error[index])) "not_estimable" else "failed"
     } else {
       nodes$status[index] <<- "completed"
